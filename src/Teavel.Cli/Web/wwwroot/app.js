@@ -1422,7 +1422,12 @@ async function stock({ title, lede, kind }) {
   const p = await api('/api/plan');
   const g = await api('/api/groups');
 
+  // 보안 그룹은 재고(Exchange)에 안 보인다. 고급에서 한 번 읽어 두었으면
+  // 그 결과가 앱에 남아 있으므로 <b>로그인 없이</b> 여기서도 보여 줄 수 있다.
+  const adv = await api('/api/advanced');
+
   state.groups = g.rows;
+  state.adv = Object.assign({}, state.adv, { creationGroups: adv.creation.groups || [] });
 
   const mine = r => (r.kind === 'Team') === team;
   const make = p.rows.filter(r => r.action === '만들 것' && mine(r));
@@ -1476,7 +1481,11 @@ async function stock({ title, lede, kind }) {
         <div class="sub">Teavel 판이 올라가도 그대로 남습니다.</div>
       </div>
       <button id="reset">처음 상태로 되돌리기</button>
-    </div>` : ''}`;
+    </div>` : ''}
+
+    ${team ? '' : securitySection(adv)}`;
+
+  wireSecurity();
 
   const owners = $('#owners');
   if (owners) owners.onclick = () => openClasses('owner');
@@ -1623,6 +1632,78 @@ function openNewTeam() {
       if (!started.ok) { toast(started.message, true); return; }
       run(started, draw);
     };
+  });
+}
+
+/**
+ * 이 학교의 <b>보안 그룹</b>. 재고에는 안 나오는 것들이다.
+ *
+ * 위 표는 Exchange 로 읽어서 Microsoft 365 그룹만 안다. 그런데 학교에는 보안 그룹이
+ * 따로 있고(Students 같은 것), 그것들도 정리 대상이다. 실기에서 있는 줄도 몰랐다.
+ *
+ * <b>따로 세워 둔다.</b> 위 표와 섞으면 지우는 무게가 달라서 위험하다 —
+ * M365 그룹은 30일 되살릴 수 있지만 보안 그룹은 지우는 순간 끝이다.
+ */
+function securitySection(adv) {
+  const rows = (adv.creation.groups || []).filter(r => r.kind !== 'm365');
+
+  if (!adv.creation.read) {
+    return `
+      <h2>보안 그룹</h2>
+      <div class="card" style="display:flex;align-items:center;gap:14px">
+        <div class="grow">
+          <b>보안 그룹은 위 표에 나오지 않습니다.</b>
+          <div class="sub">위 표는 메일·그룹(Exchange)으로 읽는데 보안 그룹은 거기 안 보입니다.
+          보시려면 한 번 읽어야 하고, 그때 권한을 허용하는 화면이 뜹니다. 읽기만 합니다.</div>
+        </div>
+        <button class="go" id="sec-read">지금 읽기</button>
+      </div>`;
+  }
+
+  return `
+    <h2>보안 그룹 <span class="sub">${rows.length}개</span></h2>
+    <p class="lede">위 표에 나오지 않는 것들입니다. <b>지우면 되살릴 수 없습니다</b> —
+    Microsoft 365 그룹과 달리 [삭제된 그룹] 에 남지 않습니다.</p>
+
+    ${rows.length === 0 ? `<div class="card"><b>보안 그룹이 없습니다.</b></div>` : `
+    <div class="wrap"><table>
+      <thead><tr><th>이름</th><th class="num">구성원</th><th>만든 날</th><th>종류</th><th></th></tr></thead>
+      <tbody>${rows.map(r => `
+        <tr>
+          <td class="name">${esc(r.name)}</td>
+          <td class="num">${r.members === '' ? '<span class="sub">모름</span>' : esc(r.members) + '명'}</td>
+          <td class="tight sub">${esc(r.made) || '모름'}</td>
+          <td><span class="pill ${r.kind === 'security' ? 'sys' : 'stop'}">${r.kind === 'security' ? '보안 그룹' : '배포 그룹'}</span></td>
+          <td class="tight"><button class="tiny bad" data-secdel="${esc(r.id)}">지우기</button></td>
+        </tr>`).join('')}</tbody>
+    </table></div>`}
+
+    <div style="margin-top:12px"><button id="sec-read">다시 읽기</button></div>`;
+}
+
+function wireSecurity() {
+  const read = $('#sec-read');
+  if (read) read.onclick = async () => run(await api('/api/advanced/creation/read', {}), draw);
+
+  $$('button[data-secdel]').forEach(b => b.onclick = async () => {
+    const row = (state.adv.creationGroups || []).find(x => x.id === b.dataset.secdel);
+    if (!row) return;
+
+    const typed = await ask({
+      title: '보안 그룹 지우기',
+      confirm: '지우기', danger: true, field: true, placeholder: row.name,
+      body: `<div class="card warn" style="margin:0 0 12px">
+               <b>보안 그룹은 되살릴 수 없습니다.</b>
+               <div class="sub">Microsoft 365 그룹은 [삭제된 그룹] 에 30일 남지만,
+               보안 그룹은 거기 남지 않습니다. 지우면 끝입니다.</div>
+             </div>
+             <p><b>${esc(row.name)}</b>${row.members === '' ? '' : ` · 구성원 ${esc(row.members)}명`}</p>
+             <p>이 그룹으로 무엇을 통제하고 있었다면 그 통제가 함께 풀립니다.<br>
+             지우시려면 아래에 <b>이름을 그대로</b> 적어 주세요.</p>`,
+    });
+    if (typed === null) return;
+
+    run(await api('/api/advanced/groups/delete', { id: row.id, typed: (typed || '').trim() }), draw);
   });
 }
 
@@ -1775,9 +1856,9 @@ PAGES['고급'] = async () => {
   const groups = await api('/api/groups');
   const people = await api('/api/people');
 
-  // 고르개가 이 둘에 기댄다. 팀·그룹 낱장을 안 거치고 바로 여기로 와도 채워져야 한다.
+  // 고르개가 이것들에 기댄다. 팀·그룹 낱장을 안 거치고 바로 여기로 와도 채워져야 한다.
   state.groups = groups.rows || [];
-  state.adv = { people: people.rows || [] };
+  state.adv = { people: people.rows || [], creationGroups: adv.creation.groups || [] };
 
   const c = adv.creation;
   const t = adv.chat;
@@ -1907,19 +1988,34 @@ PAGES['고급'] = async () => {
   };
 
   const tApply = $('#t-apply'); if (tApply) tApply.onclick = () => openChatApply();
-  const tRevert = $('#t-revert'); if (tRevert) tRevert.onclick = () => openChatRevert(t.before);
+  const tRevert = $('#t-revert'); if (tRevert) tRevert.onclick = () => openChatRevert(t.before, t);
 };
 
-/** 허용 그룹 고르개. 팀·그룹 낱장이 이미 아는 것 중에서 고른다. */
+/**
+ * 허용 그룹 고르개.
+ *
+ * 재고(Exchange)가 아니라 <b>디렉터리에서 읽은 것</b>을 쓴다. 학교가 들고 있는 교직원
+ * 명부는 대개 보안 그룹인데, 그것이 재고에는 안 보인다. 그래서 보안 그룹을 먼저 세운다.
+ *
+ * 배포 그룹은 보여 주되 못 고르게 한다 — 마이크로소프트가 이 설정에 받지 않는다.
+ * 감춰 버리면 '내가 아는 그 그룹이 왜 없지' 로 끝나고 까닭을 알 수 없다.
+ */
 function creationPicker(pickedId) {
-  const rows = (state.groups || []).filter(r => r.groupId);
+  const rows = state.adv && state.adv.creationGroups ? state.adv.creationGroups : [];
+
+  const label = { security: '보안 그룹', m365: 'Microsoft 365 그룹', distribution: '배포 그룹 — 여기엔 쓸 수 없습니다' };
 
   return `<select id="c-group" style="width:100%;max-width:520px">
       <option value="">아무도 — 전역 관리자만 만들 수 있게 합니다</option>
-      ${rows.map(r => `<option value="${esc(r.groupId)}" ${r.groupId === pickedId ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}
+      ${rows.map(r => `<option value="${esc(r.id)}" ${r.id === pickedId ? 'selected' : ''} ${r.kind === 'distribution' ? 'disabled' : ''}>${esc(r.name)} — ${esc(label[r.kind] || r.kind)}</option>`).join('')}
     </select>
-    <div class="sub" style="margin-top:6px">교직원 그룹이 있으면 그것을 고르세요.
-    없으면 <b>'아무도'</b> 로 두셔도 됩니다 — teavel 이 반 팀을 만드는 일은 전역 관리자로 하므로 그대로 됩니다.</div>`;
+    <div class="card warn" style="margin-top:8px">
+      <b>여기 고른 그룹에 든 사람만 만들 수 있게 됩니다.</b>
+      <div class="sub">그러므로 <b>교직원 그룹</b>을 고르셔야 합니다.
+      학생 그룹을 고르면 <b>학생만</b> 만들 수 있게 되어 반대가 됩니다.</div>
+    </div>
+    <div class="sub" style="margin-top:6px">마땅한 교직원 그룹이 없으면 <b>'아무도'</b> 로 두셔도 됩니다 —
+    teavel 이 반 팀을 만드는 일은 전역 관리자로 하므로 그대로 됩니다.</div>`;
 }
 
 async function applyCreation(sel) {
@@ -2068,50 +2164,92 @@ function openChatApply() {
   });
 }
 
-/** 되돌리기. 처음 읽었던 값이 그대로 기본값이 된다. */
-function openChatRevert(before) {
+/**
+ * 되돌리기 — 처음 읽어 둔 값이 <b>기본값</b>이 되고, 손으로 고칠 수 있다.
+ *
+ * 값을 보여 주기만 하고 그대로 밀어 넣지 않는 까닭이 있다. 적어 둔 '처음 값' 은
+ * <b>Teavel 이 처음 봤을 때</b>의 값이지 그 학교가 태초에 쓰던 값이 아니다.
+ * 관리자가 이미 손으로 걸어 둔 뒤에 Teavel 을 처음 붙였다면, 적힌 처음 값이 곧
+ * '걸린 상태' 다 — 그대로 되돌리면 아무것도 안 바뀐다. 실기에서 바로 그랬다(2026-09-08).
+ *
+ * 그때 단추만 있으면 관리자는 눌러 놓고 왜 그대로인지 모른다. 그래서 <b>같으면 같다고
+ * 말하고</b>, 무엇으로 맞출지를 여기서 고르게 한다.
+ */
+function openChatRevert(before, now) {
   const b = before || { allowUserChat: false, globalRole: '', roleBased: false, privateCalling: true };
+
+  const same = now && before
+    && b.allowUserChat === now.allowUserChat
+    && b.roleBased === now.roleBased
+    && b.privateCalling === now.privateCalling
+    && (b.globalRole || '') === (now.globalRole || '');
+
+  const roles = ['Restricted', 'Limited', 'Full'];
 
   veil(`
     <h3>학생 채팅 통제 되돌리기</h3>
-    <p>이 화면을 처음 열었을 때 읽어 둔 값으로 돌립니다.</p>
+    <p>아래 값으로 맞춥니다. <b>Teavel 이 처음 읽었을 때의 값</b>이 미리 채워져 있습니다.</p>
 
-    <div class="wrap"><table>
-      <thead><tr><th>설정</th><th>되돌아갈 값</th></tr></thead>
-      <tbody>
-        <tr><td>채팅</td><td>${b.allowUserChat ? '켬' : '끔'}</td></tr>
-        <tr><td>그 밖의 모두에게 주는 역할</td><td>${esc(b.globalRole) || '<span class="sub">건드리지 않음</span>'}</td></tr>
-        <tr><td>감독(역할에 따른 채팅)</td><td>${b.roleBased ? '켬' : '끔'}</td></tr>
-        <tr><td>개인 통화</td><td>${b.privateCalling ? '열림' : '막힘'}</td></tr>
-      </tbody>
-    </table></div>
+    ${same ? `<div class="card warn">
+      <b>이 값이 지금 값과 똑같습니다 — 이대로는 아무것도 바뀌지 않습니다.</b>
+      <div class="sub">Teavel 이 이 학교를 처음 봤을 때 <b>이미 감독 채팅이 걸려 있었습니다.</b>
+      그래서 '처음 값' 이 곧 걸린 상태입니다.
+      정말 푸시려면 아래에서 <b>감독을 끔</b>으로 바꿔 주세요.</div>
+    </div>` : ''}
 
     ${before ? '' : `<div class="card warn">
-      <b>처음 값을 못 읽었습니다.</b>
-      <div class="sub">화면을 새로 여신 것 같습니다. 위의 값은 문서의 기본 되돌리기 값이라
-      이 학교가 원래 쓰던 값과 다를 수 있습니다. 잘 모르시겠으면 [지금 상태 보기] 로 먼저 확인해 주세요.</div>
+      <b>처음 값이 적혀 있지 않습니다.</b>
+      <div class="sub">아래는 문서의 기본 되돌리기 값이라 이 학교가 쓰던 값과 다를 수 있습니다.
+      <b>원래 채팅이 열려 있던 학교라면 이대로 하면 통째로 닫힙니다.</b> 잘 모르시겠으면 그만두세요.</div>
     </div>`}
 
-    <div class="card">
+    <label class="lbl">감독(역할에 따른 채팅)</label>
+    <select id="cr-based" style="width:100%">
+      <option value="1" ${b.roleBased ? 'selected' : ''}>켬 — 역할대로 걸립니다</option>
+      <option value="0" ${b.roleBased ? '' : 'selected'}>끔 — 누구나 서로 말을 걸 수 있게 됩니다</option>
+    </select>
+
+    <label class="lbl" style="margin-top:14px">채팅</label>
+    <select id="cr-chat" style="width:100%">
+      <option value="1" ${b.allowUserChat ? 'selected' : ''}>켬</option>
+      <option value="0" ${b.allowUserChat ? '' : 'selected'}>끔 — 아이가 선생님에게 물어볼 길도 닫힙니다</option>
+    </select>
+
+    <label class="lbl" style="margin-top:14px">그 밖의 모두에게 주는 역할</label>
+    <select id="cr-role" style="width:100%">
+      <option value="">건드리지 않음</option>
+      ${roles.map(r => `<option value="${r}" ${r === (b.globalRole || '') ? 'selected' : ''}>${r}</option>`).join('')}
+    </select>
+
+    <label class="lbl" style="margin-top:14px">개인 통화</label>
+    <select id="cr-call" style="width:100%">
+      <option value="1" ${b.privateCalling ? 'selected' : ''}>열림</option>
+      <option value="0" ${b.privateCalling ? '' : 'selected'}>막힘</option>
+    </select>
+
+    <div class="card" style="margin-top:14px">
       <b>교사 정책은 지우지 않습니다.</b>
-      <div class="sub">감독을 끄면 효력이 없어지고, 다시 켜실 때 그대로 쓰입니다.</div>
+      <div class="sub">감독을 끄면 효력이 없어지고, 다시 켜실 때 그대로 쓰입니다.
+      교사에게 준 정책도 그대로 둡니다.</div>
     </div>
 
     <div class="acts">
       <button id="cr-no">그만두기</button>
-      <button id="cr-go" class="go">되돌리기</button>
+      <button id="cr-go" class="go">이 값으로 맞추기</button>
     </div>`,
 
   (el, shut) => {
     $('#cr-no', el).onclick = shut;
+
     $('#cr-go', el).onclick = async () => {
+      const body = {
+        roleBased: $('#cr-based', el).value === '1',
+        allowUserChat: $('#cr-chat', el).value === '1',
+        globalRole: $('#cr-role', el).value,
+        privateCalling: $('#cr-call', el).value === '1',
+      };
       shut();
-      run(await api('/api/advanced/chat/revert', {
-        allowUserChat: b.allowUserChat,
-        globalRole: b.globalRole,
-        roleBased: b.roleBased,
-        privateCalling: b.privateCalling,
-      }), draw);
+      run(await api('/api/advanced/chat/revert', body), draw);
     };
   });
 }

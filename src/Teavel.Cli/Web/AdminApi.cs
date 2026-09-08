@@ -189,6 +189,7 @@ public sealed class AdminApi
             "/api/advanced" => Ok(Advanced()),
             "/api/advanced/creation/read" => Ok(StartCreationRead(ct)),
             "/api/advanced/creation/apply" => Ok(StartCreationApply(ask, ct)),
+            "/api/advanced/groups/delete" => Ok(StartDirectoryGroupDelete(ask, ct)),
             "/api/advanced/chat/read" => Ok(StartChatRead(ct)),
             "/api/advanced/chat/apply" => Ok(StartChatApply(ask, ct)),
             "/api/advanced/chat/revert" => Ok(StartChatRevert(ask, ct)),
@@ -709,9 +710,16 @@ public sealed class AdminApi
     {
         if (_graphScopes.Contains(scope)) return true;
 
+        // 이미 받아 둔 권한까지 <b>함께</b> 달라고 한다.
+        //
+        // 새것만 적어 보내면 토큰이 그 하나로 갈릴 수 있다. 그러면 앞서 되던 비밀번호
+        // 바꾸기가 '권한 없음' 으로 조용히 실패하는데, 여기 _graphScopes 는 아직 받아 둔
+        // 줄 알고 있으므로 다시 묻지도 않는다. 아무도 그 까닭을 모르게 된다.
+        var want = new List<string>(_graphScopes) { scope };
+
         var g = await GraphAsync(ct).ConfigureAwait(false);
         var res = await g.CallAsync("Connect-TeavelGraph",
-            new Dictionary<string, object?> { ["Scopes"] = new[] { scope } },
+            new Dictionary<string, object?> { ["Scopes"] = want },
             timeout: TimeSpan.FromMinutes(20), ct: ct).ConfigureAwait(false);
 
         if (res.Ok)
@@ -1751,8 +1759,13 @@ public sealed class AdminApi
     /// 문서의 되돌리기는 채팅을 통째로 끄지만, 그 학교가 원래 어땠는지는 학교마다 다르다.
     /// 원래 열려 있던 학교를 닫아 놓고 '되돌렸다' 고 할 수는 없다. 그래서 한 번만 적고
     /// 덮지 않는다 — 건 뒤의 상태로 덮으면 되돌릴 곳이 사라진다.
+    ///
+    /// <para>
+    /// 그리고 <b>화면을 닫아도 남아야 한다</b>(<see cref="ChatBefore"/>). 되돌릴 일은 대개
+    /// 한참 뒤에 오는데, 그때 이 값이 없으면 되돌리기가 짐작이 된다.
+    /// </para>
     /// </remarks>
-    private Dictionary<string, string>? _chatBefore;
+    private Dictionary<string, string>? _chatBefore = ChatBefore.Load();
 
     private string _creationSays = "";
     private string _chatSays = "";
@@ -1773,6 +1786,12 @@ public sealed class AdminApi
                 allowedGroupId = _creation.GetValueOrDefault("allowedGroupId", ""),
                 allowedGroupName = _creation.GetValueOrDefault("allowedGroupName", ""),
                 allowedGroupMissing = Yes(_creation, "allowedGroupMissing"),
+
+                // 이름순으로 낸다. 보안 그룹이 먼저다 — 교직원 명부는 대개 그쪽이다.
+                groups = _creationGroups
+                    .OrderBy(x => x.Kind == "security" ? 0 : x.Kind == "m365" ? 1 : 2)
+                    .ThenBy(x => x.Name, StringComparer.CurrentCulture)
+                    .Select(x => new { id = x.Id, name = x.Name, kind = x.Kind, made = x.Made, members = x.Members }),
             },
             chat = new
             {
@@ -1840,8 +1859,48 @@ public sealed class AdminApi
             _creationRead = true;
 
             job.Ok(res.Message);
+
+            // 고를 수 있는 그룹도 같은 걸음에 읽는다.
+            //
+            // 재고(Exchange)에는 <b>보안 그룹이 안 보인다.</b> 학교가 들고 있는 교직원
+            // 명부는 대개 보안 그룹이므로, 재고만 보여 주면 정작 골라야 할 것이 없다.
+            // 여기는 이미 Directory 권한으로 붙어 있어 로그인이 늘지 않는다.
+            var list = await g.CallAsync("Get-TeavelDirectoryGroup",
+                timeout: TimeSpan.FromMinutes(3), ct: jct).ConfigureAwait(false);
+
+            _creationGroups.Clear();
+
+            if (list.Ok)
+            {
+                foreach (var line in list.Details)
+                {
+                    var f = line.Split('\t');
+                    if (f.Length < 4 || !string.Equals(f[0], "GROUP", StringComparison.Ordinal)) continue;
+                    if (f[1].Trim().Length == 0) continue;
+
+                    _creationGroups.Add(new DirectoryGroup(
+                        f[1].Trim(), f[2].Trim(), f[3].Trim(),
+                        f.Length > 4 ? f[4].Trim() : "",
+                        f.Length > 5 ? f[5].Trim() : ""));
+                }
+
+                job.Ok(list.Message);
+            }
+            else job.Warn($"고를 수 있는 그룹을 읽지 못했습니다 — {list.Message}");
+
             job.Finish("읽었습니다.");
         }, ct));
+
+    /// <summary>
+    /// 디렉터리에서 읽은 그룹 하나. <c>Kind</c> 는 security · m365 · distribution.
+    /// </summary>
+    /// <remarks>
+    /// <c>Members</c> 가 빈 칸이면 <b>0명이 아니라 모른다는 뜻</b>이다. 세지 못한 것을
+    /// 0명으로 보여 주면 멀쩡한 그룹이 '비었으니 지워도 되겠네' 로 보인다.
+    /// </remarks>
+    private readonly record struct DirectoryGroup(string Id, string Name, string Kind, string Made, string Members);
+
+    private readonly List<DirectoryGroup> _creationGroups = new();
 
     private object StartCreationApply(HttpAsk ask, CancellationToken ct)
     {
@@ -1892,6 +1951,53 @@ public sealed class AdminApi
         }, ct));
     }
 
+    /// <summary>
+    /// 디렉터리 그룹 하나를 지운다. <b>보안 그룹을 지우는 유일한 길이다.</b>
+    /// </summary>
+    /// <remarks>
+    /// 재고 쪽 지우기(<c>/api/groups/delete</c>)는 Exchange 라 M365 그룹만 안다.
+    /// 되돌릴 수 있는 정도도 다르다 — M365 그룹은 30일 남지만 보안 그룹은 그 자리에서
+    /// 끝이다. 그래서 문턱은 같게 두되(이름 그대로 적기), 화면이 하는 말은 달라야 한다.
+    /// </remarks>
+    private object StartDirectoryGroupDelete(HttpAsk ask, CancellationToken ct)
+    {
+        if (!_creationRead)
+            return new { ok = false, message = "먼저 그룹 목록을 읽어 주세요." };
+
+        var body = Body(ask);
+        var id = Str(body, "id");
+        var typed = Str(body, "typed").Trim();
+
+        var found = _creationGroups.FindIndex(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (found < 0) return new { ok = false, message = "그 그룹을 찾지 못했습니다. 목록을 다시 읽어 주세요." };
+
+        var g = _creationGroups[found];
+
+        if (!string.Equals(typed, g.Name.Trim(), StringComparison.Ordinal))
+            return new { ok = false, message = "적으신 이름이 다릅니다. 지우지 않았습니다." };
+
+        return Started(_jobs.Start($"'{g.Name}' 지우기", async (job, jct) =>
+        {
+            if (!await EnsureGraphAsync(job, DirectoryScope, jct).ConfigureAwait(false))
+            { job.Finish("연결하지 못했습니다."); return; }
+
+            var graph = await GraphAsync(jct).ConfigureAwait(false);
+            var res = await graph.CallAsync("Remove-TeavelDirectoryGroup",
+                new Dictionary<string, object?> { ["GroupId"] = g.Id },
+                timeout: TimeSpan.FromMinutes(3), ct: jct).ConfigureAwait(false);
+
+            if (!res.Ok) { job.Error(res.Message); job.Details(res.Details); job.Finish("지우지 못했습니다."); return; }
+
+            job.Ok(res.Message);
+            job.Details(res.Details);
+
+            // 목록에서도 뺀다. 안 빼면 방금 지운 것이 그대로 남아 다시 누르게 된다.
+            _creationGroups.RemoveAll(x => string.Equals(x.Id, g.Id, StringComparison.OrdinalIgnoreCase));
+
+            job.Finish("지웠습니다.");
+        }, ct));
+    }
+
     // ── 학생끼리 채팅 못 하게 ──
 
     private object StartChatRead(CancellationToken ct)
@@ -1917,7 +2023,11 @@ public sealed class AdminApi
         _chatRead = true;
 
         // 한 번만 적는다. 두 번째부터는 이미 건 뒤일 수 있다.
-        _chatBefore ??= new Dictionary<string, string>(_chat, StringComparer.OrdinalIgnoreCase);
+        if (_chatBefore is null)
+        {
+            _chatBefore = new Dictionary<string, string>(_chat, StringComparer.OrdinalIgnoreCase);
+            ChatBefore.SaveOnce(_chatBefore);
+        }
 
         job.Ok(res.Message);
     }
@@ -2030,6 +2140,11 @@ public sealed class AdminApi
 
             job.Ok(res.Message);
             job.Details(res.Details);
+
+            // 되돌렸으니 지금 값이 곧 처음 값이다. 적어 둔 것을 버리고 다시 읽어 새로 적는다.
+            // 안 버리면 몇 학기 지난 값이 '처음 값' 이라며 계속 남는다.
+            ChatBefore.Forget();
+            _chatBefore = null;
 
             await ReadChatAsync(job, jct).ConfigureAwait(false);
             job.Finish("되돌렸습니다.");

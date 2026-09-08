@@ -180,7 +180,14 @@ while ($true) {
         # 비밀번호만 Graph 를 쓴다. 다른 것과 섞이지 않게 줄을 갈라 둔다.
         'Get-TeavelGraphReadiness', 'Install-TeavelGraphModule',
         'Connect-TeavelGraph', 'Reset-TeavelPassword',
-        'Set-TeavelAccountBlocked', 'Remove-TeavelAccount'
+        'Set-TeavelAccountBlocked', 'Remove-TeavelAccount',
+
+        # 고급 기능 — 학교 전체에 한 번 거는 설정. 이것도 줄을 갈라 둔다.
+        # 팀 만들기 제한은 Graph 를, 채팅 통제는 Teams 를 쓴다.
+        'Get-TeavelDirectoryGroup', 'Remove-TeavelDirectoryGroup',
+        'Get-TeavelGroupCreationPolicy', 'Set-TeavelGroupCreationPolicy',
+        'Get-TeavelChatPolicy', 'Set-TeavelChatBaseline', 'Grant-TeavelChatFaculty',
+        'Enable-TeavelSupervisedChat', 'Reset-TeavelChatPolicy'
     )
     if ($allowed -notcontains $fn) {
         Write-TeavelReply -Ok $false -Message "'$fn' 은(는) 여기서 실행할 수 없습니다."
