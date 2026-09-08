@@ -186,6 +186,12 @@ public sealed class AdminApi
             "/api/password/install" => Ok(StartGraphInstall(ct)),
             "/api/password/reset" => Ok(StartReset(ask, ct)),
             "/api/password/result" => Ok(ResetResult(ask.Q("id"))),
+            "/api/advanced" => Ok(Advanced()),
+            "/api/advanced/creation/read" => Ok(StartCreationRead(ct)),
+            "/api/advanced/creation/apply" => Ok(StartCreationApply(ask, ct)),
+            "/api/advanced/chat/read" => Ok(StartChatRead(ct)),
+            "/api/advanced/chat/apply" => Ok(StartChatApply(ask, ct)),
+            "/api/advanced/chat/revert" => Ok(StartChatRevert(ask, ct)),
             "/api/refresh" => Ok(StartRefresh(ct)),
             "/api/quit" => Quit(),
 
@@ -1701,7 +1707,7 @@ public sealed class AdminApi
         if (_teamsReady) { job.Dim("팀에 이미 붙어 있는 것으로 보고 넘어갑니다."); return true; }
 
         job.Info("팀 작업을 위해 로그인이 한 번 더 필요합니다.");
-        job.Info("창은 저절로 뜨지 않습니다 — 아래에 나오는 주소와 코드를 인터넷 창에 직접 넣으셔야 합니다.");
+        job.Info("로그인 창을 먼저 띄워 봅니다. 그 길이 막히면 주소와 코드가 여기 나오니, 그때 인터넷 창에 직접 넣으시면 됩니다.");
 
         var res = await _host.CallAsync("Connect-TeavelM365",
             new Dictionary<string, object?> { ["TeamsToo"] = true },
@@ -1724,6 +1730,310 @@ public sealed class AdminApi
 
         _teamsReady = true;
         return true;
+    }
+
+    // ───────────────────────────── 고급 기능 ─────────────────────────────
+    //
+    // 여기 둘은 <b>테넌트 전체</b>를 건드린다. 한 사람도 한 팀도 아니고 학교 전부다.
+    // 그래서 다른 낱장에 없는 규칙을 하나 더 둔다 — <b>먼저 읽지 않으면 걸 수 없다.</b>
+    // 되돌릴 자리를 모르는 채로 거는 것은 되돌릴 수 없는 것과 같기 때문이다.
+
+    /// <summary>팀 만들기 제한에 필요한 권한. 비밀번호·삭제와 또 다른 것이라 따로 센다.</summary>
+    private const string DirectoryScope = "Directory.ReadWrite.All";
+
+    private readonly Dictionary<string, string> _creation = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _chat = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// <b>맨 처음</b> 읽은 채팅 설정. 되돌리기가 여기로 간다.
+    /// </summary>
+    /// <remarks>
+    /// 문서의 되돌리기는 채팅을 통째로 끄지만, 그 학교가 원래 어땠는지는 학교마다 다르다.
+    /// 원래 열려 있던 학교를 닫아 놓고 '되돌렸다' 고 할 수는 없다. 그래서 한 번만 적고
+    /// 덮지 않는다 — 건 뒤의 상태로 덮으면 되돌릴 곳이 사라진다.
+    /// </remarks>
+    private Dictionary<string, string>? _chatBefore;
+
+    private string _creationSays = "";
+    private string _chatSays = "";
+    private bool _creationRead;
+    private bool _chatRead;
+
+    private object Advanced()
+    {
+        var role = _chat.GetValueOrDefault("globalRole", "");
+
+        return new
+        {
+            creation = new
+            {
+                read = _creationRead,
+                message = _creationSays,
+                restricted = Yes(_creation, "restricted"),
+                allowedGroupId = _creation.GetValueOrDefault("allowedGroupId", ""),
+                allowedGroupName = _creation.GetValueOrDefault("allowedGroupName", ""),
+                allowedGroupMissing = Yes(_creation, "allowedGroupMissing"),
+            },
+            chat = new
+            {
+                read = _chatRead,
+                message = _chatSays,
+                allowUserChat = Yes(_chat, "allowUserChat"),
+                globalRole = role,
+                roleBased = Yes(_chat, "roleBased"),
+                privateCalling = Yes(_chat, "privateCalling"),
+                faculty = Yes(_chat, "faculty"),
+
+                // 셋이 다 맞아야 감독 채팅이다. 하나만 봐서는 '켜 놓은 줄 알았는데
+                // 아니었다' 가 생긴다 — 감독만 켜고 역할을 안 잠근 상태가 그렇다.
+                supervised = Yes(_chat, "roleBased") && Yes(_chat, "allowUserChat")
+                          && string.Equals(role, "Restricted", StringComparison.OrdinalIgnoreCase),
+
+                before = _chatBefore is null ? null : (object)new
+                {
+                    allowUserChat = Yes(_chatBefore, "allowUserChat"),
+                    globalRole = _chatBefore.GetValueOrDefault("globalRole", ""),
+                    roleBased = Yes(_chatBefore, "roleBased"),
+                    privateCalling = Yes(_chatBefore, "privateCalling"),
+                },
+            },
+        };
+    }
+
+    private static bool Yes(Dictionary<string, string> d, string key)
+        => string.Equals(d.GetValueOrDefault(key, ""), "yes", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// <c>말머리\t이름\t값</c> 꼴로 온 줄만 골라 담는다.
+    /// </summary>
+    /// <remarks>
+    /// 모양이 다른 줄은 버리고 넘어간다. 안내 한 줄 때문에 상태 전체를 못 읽으면
+    /// 화면이 '읽지 못했습니다' 만 말하게 되고, 관리자는 무엇이 켜져 있는지 모른 채로 남는다.
+    /// </remarks>
+    private static void Soak(Dictionary<string, string> into, IEnumerable<string> lines, string prefix)
+    {
+        foreach (var line in lines)
+        {
+            var f = line.Split('\t');
+            if (f.Length < 3 || !string.Equals(f[0], prefix, StringComparison.Ordinal)) continue;
+            into[f[1].Trim()] = f[2].Trim();
+        }
+    }
+
+    // ── 학생이 팀을 못 만들게 ──
+
+    private object StartCreationRead(CancellationToken ct)
+        => Started(_jobs.Start("팀 만들기 제한 — 지금 상태 읽기", async (job, jct) =>
+        {
+            if (!await EnsureGraphAsync(job, DirectoryScope, jct).ConfigureAwait(false))
+            { job.Finish("연결하지 못했습니다."); return; }
+
+            var g = await GraphAsync(jct).ConfigureAwait(false);
+            var res = await g.CallAsync("Get-TeavelGroupCreationPolicy",
+                timeout: TimeSpan.FromMinutes(3), ct: jct).ConfigureAwait(false);
+
+            if (!res.Ok) { job.Error(res.Message); job.Details(res.Details); job.Finish("읽지 못했습니다."); return; }
+
+            _creation.Clear();
+            Soak(_creation, res.Details, "CREATION");
+            _creationSays = res.Message;
+            _creationRead = true;
+
+            job.Ok(res.Message);
+            job.Finish("읽었습니다.");
+        }, ct));
+
+    private object StartCreationApply(HttpAsk ask, CancellationToken ct)
+    {
+        if (!_creationRead)
+            return new { ok = false, message = "먼저 [지금 상태 보기] 를 눌러 주세요. 지금이 어떤지 모르면 되돌릴 곳도 모릅니다." };
+
+        var body = Body(ask);
+        var restrict = !body.TryGetProperty("restrict", out var r) || r.ValueKind != JsonValueKind.False;
+        var groupId = Str(body, "allowedGroupId");
+        var groupName = Str(body, "allowedGroupName");
+
+        var title = !restrict ? "팀 만들기 제한 풀기"
+            : groupName.Length > 0 ? $"팀 만들기를 '{groupName}' 에게만 열기"
+            : "팀 만들기를 관리자만 할 수 있게";
+
+        return Started(_jobs.Start(title, async (job, jct) =>
+        {
+            if (!await EnsureGraphAsync(job, DirectoryScope, jct).ConfigureAwait(false))
+            { job.Finish("연결하지 못했습니다."); return; }
+
+            var g = await GraphAsync(jct).ConfigureAwait(false);
+            var res = await g.CallAsync("Set-TeavelGroupCreationPolicy", new Dictionary<string, object?>
+            {
+                ["AllowedGroupId"] = groupId,
+                ["Restrict"] = restrict,
+            }, timeout: TimeSpan.FromMinutes(3), ct: jct).ConfigureAwait(false);
+
+            if (!res.Ok) { job.Error(res.Message); job.Details(res.Details); job.Finish("걸지 못했습니다."); return; }
+
+            job.Ok(res.Message);
+            job.Details(res.Details);
+
+            // 걸었으면 반드시 다시 읽는다. 방금 보낸 값을 화면이 그대로 믿으면,
+            // 테넌트가 다르게 받아들였을 때 그것을 아무도 모른다.
+            var back = await g.CallAsync("Get-TeavelGroupCreationPolicy",
+                timeout: TimeSpan.FromMinutes(3), ct: jct).ConfigureAwait(false);
+
+            if (back.Ok)
+            {
+                _creation.Clear();
+                Soak(_creation, back.Details, "CREATION");
+                _creationSays = back.Message;
+                job.Ok(back.Message);
+            }
+            else job.Warn($"지금 상태를 다시 읽지 못했습니다 — {back.Message}");
+
+            job.Finish(restrict ? "걸었습니다." : "풀었습니다.");
+        }, ct));
+    }
+
+    // ── 학생끼리 채팅 못 하게 ──
+
+    private object StartChatRead(CancellationToken ct)
+        => Started(_jobs.Start("학생 채팅 — 지금 상태 읽기", async (job, jct) =>
+        {
+            if (!await EnsureTeamsAsync(job, jct).ConfigureAwait(false))
+            { job.Finish("팀에 붙지 못했습니다."); return; }
+
+            await ReadChatAsync(job, jct).ConfigureAwait(false);
+            job.Finish(_chatRead ? "읽었습니다." : "읽지 못했습니다.");
+        }, ct));
+
+    private async Task ReadChatAsync(Job job, CancellationToken ct)
+    {
+        var res = await _host.CallAsync("Get-TeavelChatPolicy",
+            timeout: TimeSpan.FromMinutes(5), ct: ct).ConfigureAwait(false);
+
+        if (!res.Ok) { job.Error(res.Message); job.Details(res.Details); return; }
+
+        _chat.Clear();
+        Soak(_chat, res.Details, "CHAT");
+        _chatSays = res.Message;
+        _chatRead = true;
+
+        // 한 번만 적는다. 두 번째부터는 이미 건 뒤일 수 있다.
+        _chatBefore ??= new Dictionary<string, string>(_chat, StringComparer.OrdinalIgnoreCase);
+
+        job.Ok(res.Message);
+    }
+
+    /// <summary>
+    /// 감독 채팅을 건다. <b>순서가 뜻을 가진다.</b>
+    /// </summary>
+    /// <remarks>
+    /// 역할을 다 정한 뒤에 감독을 켜고, 켠 뒤에 채팅을 연다. 뒤집으면 아무도 Full 이
+    /// 아닌 구간이 생기고, 그 사이 학생은 <b>선생님에게도</b> 말을 못 건다.
+    /// 그래서 한 명도 못 풀었으면 감독을 켜지 않고 멈춘다.
+    /// </remarks>
+    private object StartChatApply(HttpAsk ask, CancellationToken ct)
+    {
+        if (!_chatRead)
+            return new { ok = false, message = "먼저 [지금 상태 보기] 를 눌러 주세요. 되돌릴 자리를 적어 두어야 겁니다." };
+
+        var body = Body(ask);
+        var teachers = Arr(body, "teachers");
+        var blockCalls = !body.TryGetProperty("blockCalls", out var bc) || bc.ValueKind != JsonValueKind.False;
+
+        // 한 명도 Full 이 아니면 학생은 아무에게도 말을 걸 수 없다.
+        // 채팅을 '열어 두면서 감독하는' 설정이 채팅을 통째로 막는 설정이 되어 버린다.
+        if (teachers.Count == 0)
+            return new { ok = false, message = "교사를 한 명도 안 고르셨습니다. 그대로 걸면 학생이 선생님에게도 말을 못 겁니다." };
+
+        var byUpn = _people.ToDictionary(p => p.Upn, p => p.DisplayName, StringComparer.OrdinalIgnoreCase);
+
+        return Started(_jobs.Start($"학생 채팅 통제 — 교사 {teachers.Count}명", async (job, jct) =>
+        {
+            if (!await EnsureTeamsAsync(job, jct).ConfigureAwait(false))
+            { job.Finish("팀에 붙지 못했습니다."); return; }
+
+            job.Info("① 교사 정책을 만들고 기본값을 잠급니다.");
+
+            var first = await _host.CallAsync("Set-TeavelChatBaseline",
+                new Dictionary<string, object?> { ["BlockCalls"] = blockCalls },
+                timeout: TimeSpan.FromMinutes(10), ct: jct).ConfigureAwait(false);
+
+            if (!first.Ok) { job.Error(first.Message); job.Details(first.Details); job.Finish("멈췄습니다."); return; }
+            job.Ok(first.Message);
+            job.Details(first.Details);
+
+            job.Info($"② 교사 {teachers.Count}명에게 그 정책을 줍니다.");
+
+            var done = 0;
+            var failed = 0;
+
+            foreach (var upn in teachers)
+            {
+                jct.ThrowIfCancellationRequested();
+
+                var res = await _host.CallAsync("Grant-TeavelChatFaculty", new Dictionary<string, object?>
+                {
+                    ["Identity"] = upn,
+                    ["Calls"] = blockCalls,
+                }, timeout: TimeSpan.FromMinutes(3), ct: jct).ConfigureAwait(false);
+
+                var name = byUpn.TryGetValue(upn, out var n) && n.Length > 0 ? n : upn;
+
+                if (res.Ok) { job.Ok($"{name} — 교사로 풀었습니다."); done++; }
+                else { job.Warn($"{name} — {res.Message}"); failed++; }
+            }
+
+            if (done == 0)
+            {
+                job.Error("한 명도 풀지 못했습니다. 감독을 켜지 않고 멈춥니다 — 켜면 학생이 아무에게도 말을 못 겁니다.");
+                job.Dim("기본값은 이미 잠겼지만 감독이 꺼져 있어 지금은 아무것도 달라지지 않습니다.");
+                job.Finish("멈췄습니다.");
+                return;
+            }
+
+            job.Info("③ 감독을 켜고 채팅을 엽니다. 이 차례라야 무방비 구간이 안 생깁니다.");
+
+            var last = await _host.CallAsync("Enable-TeavelSupervisedChat",
+                timeout: TimeSpan.FromMinutes(10), ct: jct).ConfigureAwait(false);
+
+            if (!last.Ok) { job.Error(last.Message); job.Details(last.Details); job.Finish("감독을 켜지 못했습니다."); return; }
+            job.Ok(last.Message);
+            job.Details(last.Details);
+
+            await ReadChatAsync(job, jct).ConfigureAwait(false);
+
+            job.Finish(failed == 0 ? $"교사 {done}명으로 걸었습니다." : $"교사 {done}명으로 걸고 {failed}명은 못 했습니다.");
+        }, ct));
+    }
+
+    private object StartChatRevert(HttpAsk ask, CancellationToken ct)
+    {
+        var body = Body(ask);
+        var allowChat = body.TryGetProperty("allowUserChat", out var a) && a.ValueKind == JsonValueKind.True;
+        var roleBased = body.TryGetProperty("roleBased", out var rb) && rb.ValueKind == JsonValueKind.True;
+        var calling = body.TryGetProperty("privateCalling", out var pc) && pc.ValueKind == JsonValueKind.True;
+        var role = Str(body, "globalRole");
+
+        return Started(_jobs.Start("학생 채팅 통제 되돌리기", async (job, jct) =>
+        {
+            if (!await EnsureTeamsAsync(job, jct).ConfigureAwait(false))
+            { job.Finish("팀에 붙지 못했습니다."); return; }
+
+            var res = await _host.CallAsync("Reset-TeavelChatPolicy", new Dictionary<string, object?>
+            {
+                ["AllowUserChat"] = allowChat,
+                ["GlobalRole"] = role,
+                ["RoleBased"] = roleBased,
+                ["PrivateCalling"] = calling,
+            }, timeout: TimeSpan.FromMinutes(10), ct: jct).ConfigureAwait(false);
+
+            if (!res.Ok) { job.Error(res.Message); job.Details(res.Details); job.Finish("되돌리지 못했습니다."); return; }
+
+            job.Ok(res.Message);
+            job.Details(res.Details);
+
+            await ReadChatAsync(job, jct).ConfigureAwait(false);
+            job.Finish("되돌렸습니다.");
+        }, ct));
     }
 
     // ───────────────────────────── 잔손 ─────────────────────────────

@@ -1637,8 +1637,18 @@ function Connect-TeavelGraph {
     # 계정을 지울 때는 동의 화면에 뜨는 권한 이름부터 다르다. 안내가 실제 화면과
     # 다르면 관리자는 '내가 뭘 잘못 눌렀나' 하고 [취소] 를 누른다.
     $wide = $Scopes -contains 'User.ReadWrite.All'
+    $dir  = $Scopes -contains 'Directory.ReadWrite.All'
 
-    if ($wide) {
+    if ($dir) {
+        $head  = '팀 만들기를 제한하려면 권한을 한 번 허용해야 합니다'
+        $shown = '디렉터리 읽기/쓰기 (Directory.ReadWrite.All)'
+        $note  = @(
+            '  이 허용은 학교 설정을 바꾸는 것이라 앞의 것들보다 넓습니다.',
+            '  teavel 은 이 권한으로 그룹 만들기 설정 한 가지만 읽고 씁니다.',
+            '  건 제한은 같은 자리에서 언제든 푸실 수 있습니다.'
+        )
+    }
+    elseif ($wide) {
         $head  = '계정을 지우려면 권한을 한 번 허용해야 합니다'
         $shown = '사용자 읽기/쓰기 (User.ReadWrite.All)'
         $note  = @(
@@ -1784,6 +1794,322 @@ function Set-TeavelAccountBlocked {
     New-TeavelResult -Message "$Identity — $what" -Details @()
 }
 
+
+# ════════════════════ 고급 — 학생이 팀을 못 만들게 ════════════════════
+<#
+    학교 테넌트의 기본값은 <b>누구나 Microsoft 365 그룹을 만들 수 있음</b>이다.
+    팀은 그 그룹 위에 서므로, 학생도 팀을 만들 수 있다는 뜻이다. 그렇게 생긴 팀은
+    명단에도 없고 담임도 모른다.
+
+    통째로 끄면 선생님도 못 만든다. 그래서 <b>허용 목록</b>으로 간다 —
+    기본을 끄고, 고른 그룹에 든 사람만 만들 수 있게 한다.
+
+    채팅 통제와 같은 방향이다(docs/teams-채팅-통제.md ①·②). 틀렸을 때 새는 방향이
+    안전해야 한다. 허용 목록에서 빠진 선생님은 <b>못 만들 뿐</b>이지만,
+    차단 목록에서 빠진 학생은 <b>그대로 만든다.</b>
+
+    <b>전역 관리자는 이 설정과 무관하게 만들 수 있다.</b> 그래서 teavel 이 반 팀을
+    만드는 일은 이 제한을 걸어도 그대로 된다.
+#>
+
+# Group.Unified 설정 한 벌. 테넌트에 아직 없을 수 있고, 없다는 것 자체가
+# '아무 제한도 없다' 는 뜻이다.
+function Get-TeavelUnifiedGroupSetting {
+    param()
+
+    $r = Invoke-MgGraphRequest -Method GET -OutputType PSObject -ErrorAction Stop `
+        -Uri 'https://graph.microsoft.com/v1.0/groupSettings'
+
+    foreach ($s in @($r.value)) {
+        if ([string]$s.displayName -eq 'Group.Unified') { return $s }
+    }
+    return $null
+}
+
+function Get-TeavelGroupCreationPolicy {
+    param()
+
+    Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
+
+    $d = New-Object System.Collections.Generic.List[string]
+    $setting = Get-TeavelUnifiedGroupSetting
+
+    if (-not $setting) {
+        $d.Add("CREATION`tconfigured`tno")
+        $d.Add("CREATION`trestricted`tno")
+        return New-TeavelResult -Message '아직 제한이 없습니다 — 학생을 포함해 누구나 팀을 만들 수 있습니다.' -Details $d.ToArray()
+    }
+
+    $vals = @{}
+    foreach ($v in @($setting.values)) { $vals[[string]$v.name] = [string]$v.value }
+
+    $restricted = ($vals['EnableGroupCreation'] -eq 'false')
+    $allowed = [string]$vals['GroupCreationAllowedGroupId']
+
+    $d.Add("CREATION`tconfigured`tyes")
+    $d.Add("CREATION`trestricted`t$(if ($restricted) { 'yes' } else { 'no' })")
+    $d.Add("CREATION`tallowedGroupId`t$allowed")
+
+    if ($allowed) {
+        try {
+            $g = Invoke-MgGraphRequest -Method GET -OutputType PSObject -ErrorAction Stop `
+                -Uri ('https://graph.microsoft.com/v1.0/groups/' + $allowed + '?$select=displayName')
+            if ($g.displayName) { $d.Add("CREATION`tallowedGroupName`t$([string]$g.displayName)") }
+        }
+        catch {
+            # 그 그룹이 지워졌을 수도 있다. 그러면 아무도 못 만드는 상태다.
+            # 이름을 못 읽었다는 사실 자체가 관리자가 봐야 할 소식이다.
+            $d.Add("CREATION`tallowedGroupMissing`tyes")
+        }
+    }
+
+    $msg = $(if (-not $restricted)  { '아직 제한이 없습니다 — 학생을 포함해 누구나 팀을 만들 수 있습니다.' }
+             elseif ($allowed)      { '팀 만들기가 제한돼 있습니다 — 고른 그룹에 든 사람만 만들 수 있습니다.' }
+             else                   { '팀 만들기가 제한돼 있습니다 — 전역 관리자만 만들 수 있습니다.' })
+
+    New-TeavelResult -Message $msg -Details $d.ToArray()
+}
+
+<#
+    제한을 걸거나 푼다.
+
+    $Restrict 가 $false 면 되돌리기다 — 기본값(누구나)으로 돌아간다.
+    허용 그룹을 비워 둔 채 제한을 걸면 <b>전역 관리자만</b> 만들 수 있게 된다.
+#>
+function Set-TeavelGroupCreationPolicy {
+    param(
+        [string] $AllowedGroupId = '',
+        [bool] $Restrict = $true
+    )
+
+    Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
+
+    $want = @{
+        'EnableGroupCreation'         = $(if ($Restrict) { 'false' } else { 'true' })
+        'GroupCreationAllowedGroupId' = $(if ($Restrict) { $AllowedGroupId } else { '' })
+    }
+
+    $setting = Get-TeavelUnifiedGroupSetting
+
+    if ($setting) {
+        # PATCH 는 values 를 통째로 갈아 끼운다. 우리가 안 건드리는 값까지 다시 실어
+        # 보내지 않으면 그것들이 조용히 기본값으로 되돌아간다.
+        $vals = @()
+        $seen = @{}
+
+        foreach ($v in @($setting.values)) {
+            $n = [string]$v.name
+            $seen[$n] = $true
+            $vals += @{ name = $n; value = $(if ($want.ContainsKey($n)) { $want[$n] } else { [string]$v.value }) }
+        }
+        foreach ($n in $want.Keys) {
+            if (-not $seen.ContainsKey($n)) { $vals += @{ name = $n; value = $want[$n] } }
+        }
+
+        Invoke-MgGraphRequest -Method PATCH -ErrorAction Stop `
+            -Uri ('https://graph.microsoft.com/v1.0/groupSettings/' + [string]$setting.id) `
+            -Body @{ values = $vals } | Out-Null
+    }
+    else {
+        $tpl = $null
+        $r = Invoke-MgGraphRequest -Method GET -OutputType PSObject -ErrorAction Stop `
+            -Uri 'https://graph.microsoft.com/v1.0/groupSettingTemplates'
+        foreach ($t in @($r.value)) { if ([string]$t.displayName -eq 'Group.Unified') { $tpl = $t; break } }
+
+        if (-not $tpl) { throw '이 테넌트에서 그룹 설정 서식(Group.Unified)을 찾지 못했습니다.' }
+
+        $vals = @()
+        foreach ($v in @($tpl.values)) {
+            $n = [string]$v.name
+            $vals += @{ name = $n; value = $(if ($want.ContainsKey($n)) { $want[$n] } else { [string]$v.defaultValue }) }
+        }
+
+        Invoke-MgGraphRequest -Method POST -ErrorAction Stop `
+            -Uri 'https://graph.microsoft.com/v1.0/groupSettings' `
+            -Body @{ templateId = [string]$tpl.id; values = $vals } | Out-Null
+    }
+
+    $msg = $(if (-not $Restrict)      { '제한을 풀었습니다 — 다시 누구나 팀을 만들 수 있습니다.' }
+             elseif ($AllowedGroupId) { '제한을 걸었습니다 — 고른 그룹에 든 사람만 팀을 만들 수 있습니다.' }
+             else                     { '제한을 걸었습니다 — 전역 관리자만 팀을 만들 수 있습니다.' })
+
+    New-TeavelResult -Message $msg -Details @(
+        '이 설정은 팀뿐 아니라 Microsoft 365 그룹을 만드는 것 전체에 걸립니다.',
+        '이미 만들어진 팀은 그대로 있습니다. 반영에는 시간이 걸릴 수 있습니다.')
+}
+
+# ════════════════════ 고급 — 학생끼리 채팅 못 하게 ════════════════════
+<#
+    감독 채팅. 학생끼리는 못 하게 하고 교사와는 열어 둔다.
+    절차와 그렇게 정한 까닭은 docs/teams-채팅-통제.md 에 적어 두었다.
+
+    함수를 <b>문서의 단계대로 갈라 놓았다.</b> 순서가 뜻을 가지기 때문이다 —
+    역할을 다 정한 뒤에 감독을 켜고, 켠 뒤에 채팅을 열어야 무방비 구간이 안 생긴다.
+    한 함수에 몰아넣으면 그 순서가 안 보이고, 중간에서 끊겼을 때 어디까지 됐는지도 모른다.
+
+      Set-TeavelChatBaseline      2·3단계 — 교사 정책을 만들고 기본값을 잠근다
+      Grant-TeavelChatFaculty     4단계   — 교사 한 명에게 그 정책을 준다
+      Enable-TeavelSupervisedChat 5단계   — 감독을 켜고 채팅을 연다 (반드시 마지막)
+#>
+
+function Get-TeavelChatPolicy {
+    param()
+
+    Import-Module MicrosoftTeams -ErrorAction Stop
+
+    $d = New-Object System.Collections.Generic.List[string]
+
+    $g = Get-CsTeamsMessagingPolicy -Identity Global -ErrorAction Stop
+    $c = Get-CsTeamsClientConfiguration -Identity Global -ErrorAction Stop
+
+    $role = [string]$g.ChatPermissionRole
+    $chat = [bool]$g.AllowUserChat
+    $based = [bool]$c.AllowRoleBasedChatPermissions
+
+    $d.Add("CHAT`tallowUserChat`t$(if ($chat) { 'yes' } else { 'no' })")
+    $d.Add("CHAT`tglobalRole`t$role")
+    $d.Add("CHAT`troleBased`t$(if ($based) { 'yes' } else { 'no' })")
+
+    $calling = $null
+    try { $calling = Get-CsTeamsCallingPolicy -Identity Global -ErrorAction Stop } catch { }
+    if ($calling) {
+        $d.Add("CHAT`tprivateCalling`t$(if ([bool]$calling.AllowPrivateCalling) { 'yes' } else { 'no' })")
+    }
+
+    $faculty = $null
+    try { $faculty = Get-CsTeamsMessagingPolicy -Identity EduFaculty -ErrorAction Stop } catch { }
+    $d.Add("CHAT`tfaculty`t$(if ($faculty) { 'yes' } else { 'no' })")
+
+    $on = $based -and ($role -eq 'Restricted') -and $chat
+
+    $msg = $(if ($on)            { '감독 채팅이 켜져 있습니다 — 학생은 교사에게만 먼저 말을 걸 수 있습니다.' }
+             elseif (-not $chat) { '채팅이 통째로 꺼져 있습니다 — 아이가 선생님에게 물어볼 길도 함께 닫혀 있습니다.' }
+             else                { '아직 감독 채팅이 아닙니다 — 학생끼리 서로 말을 걸 수 있습니다.' })
+
+    New-TeavelResult -Message $msg -Details $d.ToArray()
+}
+
+function Set-TeavelChatBaseline {
+    param(
+        [bool] $BlockCalls = $true
+    )
+
+    Import-Module MicrosoftTeams -ErrorAction Stop
+
+    $d = New-Object System.Collections.Generic.List[string]
+
+    $have = $null
+    try { $have = Get-CsTeamsMessagingPolicy -Identity EduFaculty -ErrorAction Stop } catch { }
+
+    if ($have) { $d.Add('교사 정책(EduFaculty)이 이미 있습니다.') }
+    else {
+        New-CsTeamsMessagingPolicy -Identity EduFaculty -ErrorAction Stop | Out-Null
+        $d.Add('교사 정책(EduFaculty)을 만들었습니다.')
+    }
+
+    Set-CsTeamsMessagingPolicy -Identity EduFaculty -AllowUserChat $true -ChatPermissionRole Full -ErrorAction Stop
+    $d.Add('교사 — 누구에게나 먼저 말을 걸 수 있습니다(Full). 감독자가 됩니다.')
+
+    # 이 한 줄이 학생 전원과 <b>앞으로 만들어질 계정 전부</b>를 덮는다.
+    # 명단에 없는 사람도 안전한 쪽에 떨어진다 — 그래서 학생을 세지 않아도 된다.
+    Set-CsTeamsMessagingPolicy -Identity Global -ChatPermissionRole Restricted -ErrorAction Stop
+    $d.Add('그 밖의 모두 — 교사에게만 먼저 말을 걸 수 있습니다(Restricted).')
+    $d.Add('앞으로 만들어질 계정도 여기에 걸립니다.')
+
+    if ($BlockCalls) {
+        # 채팅만 막으면 음성·영상 통화로 그대로 새 나간다.
+        Set-CsTeamsCallingPolicy -Identity Global -AllowPrivateCalling $false -ErrorAction Stop
+        $d.Add('개인 통화를 막았습니다 — 채팅만 막으면 통화로 새 나갑니다.')
+
+        $c = $null
+        try { $c = Get-CsTeamsCallingPolicy -Identity AllowCalling -ErrorAction Stop } catch { }
+        if (-not $c) { New-CsTeamsCallingPolicy -Identity AllowCalling -ErrorAction Stop | Out-Null }
+
+        Set-CsTeamsCallingPolicy -Identity AllowCalling -AllowPrivateCalling $true -ErrorAction Stop
+        $d.Add('교사 통화 정책(AllowCalling)을 준비했습니다.')
+    }
+
+    New-TeavelResult -Message '기본값을 잠갔습니다.' -Details $d.ToArray()
+}
+
+function Grant-TeavelChatFaculty {
+    param(
+        [Parameter(Mandatory)][string] $Identity,
+        [bool] $Calls = $true
+    )
+
+    Import-Module MicrosoftTeams -ErrorAction Stop
+
+    Grant-CsTeamsMessagingPolicy -Identity $Identity -PolicyName EduFaculty -ErrorAction Stop
+    if ($Calls) { Grant-CsTeamsCallingPolicy -Identity $Identity -PolicyName AllowCalling -ErrorAction Stop }
+
+    New-TeavelResult -Message "$Identity — 교사로 풀었습니다." -Details @()
+}
+
+<#
+    <b>반드시 마지막이다.</b>
+
+    감독을 먼저 켜고 역할을 나중에 주면 그 사이에 아무도 Full 이 아닌 구간이 생긴다.
+    그때는 학생이 선생님에게도 말을 못 건다. 마이크로소프트 문서가 이 순서를 명시한다.
+#>
+function Enable-TeavelSupervisedChat {
+    param()
+
+    Import-Module MicrosoftTeams -ErrorAction Stop
+
+    # AllowRoleBasedChatPermissions 는 CsTeamsClientConfiguration 에 있다.
+    # CsTeamsMessagingPolicy 가 아니다 — 여기서 자주 헤맨다.
+    Set-CsTeamsClientConfiguration -Identity Global -AllowRoleBasedChatPermissions $true -ErrorAction Stop
+    Set-CsTeamsMessagingPolicy -Identity Global -AllowUserChat $true -ErrorAction Stop
+
+    New-TeavelResult -Message '감독 채팅을 켰습니다.' -Details @(
+        '이제 학생은 교사에게만 먼저 말을 걸 수 있습니다. 교사끼리, 교사에서 학생으로는 그대로 됩니다.',
+        '반영에는 몇 시간이 걸릴 수 있습니다. 바로 안 바뀐다고 다시 돌리지 마세요.',
+        '이미 만들어진 학생끼리의 방은 그대로 남습니다 — 막는 것과 지우는 것은 다른 일입니다.')
+}
+
+<#
+    되돌리기. <b>적용 전에 읽어 둔 값</b>으로 돌린다.
+
+    문서의 되돌리기는 채팅을 통째로 끄지만, 그 학교가 원래 어떤 상태였는지는
+    학교마다 다르다. 원래 열려 있던 학교를 닫아 놓고 '되돌렸다' 고 할 수는 없다.
+    그래서 무엇으로 되돌릴지를 <b>받아서</b> 한다.
+#>
+function Reset-TeavelChatPolicy {
+    param(
+        [bool] $AllowUserChat = $false,
+        [string] $GlobalRole = '',
+        [bool] $RoleBased = $false,
+        [bool] $PrivateCalling = $true
+    )
+
+    Import-Module MicrosoftTeams -ErrorAction Stop
+
+    $d = New-Object System.Collections.Generic.List[string]
+
+    # 감독부터 끈다. 역할을 먼저 되돌리면 감독이 켜진 채로 역할만 바뀌는 구간이 생긴다.
+    Set-CsTeamsClientConfiguration -Identity Global -AllowRoleBasedChatPermissions $RoleBased -ErrorAction Stop
+    $d.Add("감독 채팅 — $(if ($RoleBased) { '켬' } else { '끔' })")
+
+    if ($GlobalRole) {
+        Set-CsTeamsMessagingPolicy -Identity Global -ChatPermissionRole $GlobalRole -ErrorAction Stop
+        $d.Add("기본 역할 — $GlobalRole")
+    }
+
+    Set-CsTeamsMessagingPolicy -Identity Global -AllowUserChat $AllowUserChat -ErrorAction Stop
+    $d.Add("채팅 — $(if ($AllowUserChat) { '켬' } else { '끔' })")
+
+    try {
+        Set-CsTeamsCallingPolicy -Identity Global -AllowPrivateCalling $PrivateCalling -ErrorAction Stop
+        $d.Add("개인 통화 — $(if ($PrivateCalling) { '켬' } else { '끔' })")
+    }
+    catch { $d.Add('개인 통화는 되돌리지 못했습니다: ' + [string]$_.Exception.Message) }
+
+    $d.Add('교사 정책(EduFaculty)과 교사에게 준 정책은 그대로 둡니다 — 감독을 껐으므로 효력이 없습니다.')
+    $d.Add('다시 켜실 때 그대로 쓰입니다.')
+
+    New-TeavelResult -Message '되돌렸습니다.' -Details $d.ToArray()
+}
 Export-ModuleMember -Function `
     Test-TeavelUnderOneDrive, Get-TeavelStudentId, Get-TeavelCohort, `
     Get-TeavelModuleDirectory, Add-TeavelModulePath, Get-TeavelM365Readiness, Install-TeavelM365Module, `
@@ -1796,4 +2122,7 @@ Export-ModuleMember -Function `
     Rename-TeavelM365Group, Remove-TeavelM365Group, `
     Get-TeavelGraphReadiness, Install-TeavelGraphModule, Connect-TeavelGraph, Reset-TeavelPassword, `
     Remove-TeavelAccount, `
-    Set-TeavelAccountBlocked
+    Set-TeavelAccountBlocked, `
+    Get-TeavelGroupCreationPolicy, Set-TeavelGroupCreationPolicy, `
+    Get-TeavelChatPolicy, Set-TeavelChatBaseline, Grant-TeavelChatFaculty, `
+    Enable-TeavelSupervisedChat, Reset-TeavelChatPolicy

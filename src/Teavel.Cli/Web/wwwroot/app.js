@@ -292,6 +292,15 @@ let state = {};
 
 let drawing = false;
 
+/*
+  창 높이에 딱 맞추고 <b>표만</b> 구르는 낱장.
+
+  사람을 고르는 곳(왼쪽 나무)과 그 사람에게 할 일을 고르는 곳(명령 줄)이 동시에
+  보여야 손이 이어진다. 나머지 낱장은 글이 길어질 수 있어 낱장째 구르게 둔다 —
+  꽉 맞추면 아래쪽 글이 잘린다.
+*/
+const FILL = new Set(['구성원']);
+
 /**
  * 낱장을 다시 그린다.
  *
@@ -313,6 +322,11 @@ async function draw(quiet) {
     const page = PAGES[name] || PAGES['한눈에'];
 
     $$('a.nav').forEach(a => a.classList.toggle('on', a.getAttribute('href') === '#/' + name));
+
+    // 낱장을 그리기 <b>전에</b> 정해 둔다. 낱장 함수는 안에서 한 번 기다렸다가(api)
+    // 그리므로, 그 뒤에 붙이면 그 사이에 틀이 한 번 출렁인다.
+    $('#page').classList.toggle('fill', FILL.has(name));
+
     if (!quiet) $('#page').innerHTML = '<div class="loading">읽는 중…</div>';
 
     try { await page(); }
@@ -763,9 +777,20 @@ PAGES['구성원'] = async () => {
               ? r.groups.map(g => `<span class="pill sys" style="margin:1px">${esc(g)}</span>`).join(' ')
               : `<span class="sub">${p.scanned ? '없음' : '아직 안 읽음'}</span>`}</td>
           <td class="tight sub">${esc(r.created) || '모름'}</td>
-          <td class="tight" style="white-space:nowrap"><button class="tiny" data-upn="${esc(r.upn)}"><span class="i"></span> 이름 바꾸기</button> <button class="tiny bad" data-del="${esc(r.upn)}" title="이 사람의 계정을 지웁니다"><span class="i"></span></button></td>
+          <td class="tight" style="white-space:nowrap"><button class="tiny" data-put="${esc(r.upn)}" title="이 사람만 팀에 넣습니다"><span class="i">&#xE902;</span> 팀에 넣기</button> <button class="tiny" data-upn="${esc(r.upn)}"><span class="i"></span> 이름 바꾸기</button> <button class="tiny bad" data-del="${esc(r.upn)}" title="이 사람의 계정을 지웁니다"><span class="i"></span></button></td>
         </tr>`).join('')
         + (rows.length > 500 ? `<tr><td colspan="6" class="sub">앞의 500명만 보여 드립니다. 왼쪽에서 반을 골라 주세요.</td></tr>` : '');
+
+    // 한 사람만 팀에 넣기.
+    //
+    // 위 명령 줄의 [그룹에 넣기] 는 <b>왼쪽 나무에서 고른 가지 전체</b>가 대상이다.
+    // 그래서 전학 온 아이 하나를 3학년 2반에 넣으려면 그 반 스물아홉 명을 함께
+    // 다시 넣어야 했다(이미 든 사람은 건너뛰니 탈은 안 나지만, 관리자는 스물아홉
+    // 명이 적힌 창을 보고 손을 멈춘다). 사람은 줄에서 고르므로 문도 줄에 단다.
+    $$('#rows button[data-put]').forEach(b => b.onclick = () => {
+      const who = state.people.find(x => x.upn === b.dataset.put);
+      if (who) openAssign([who], who.name || who.upn);
+    });
 
     // 한 사람만 지우기. 왼쪽 나무로 고르는 것과 같은 창으로 가고,
     // 대상이 한 사람이므로 창이 스스로 문을 바꿔 단다(숫자 대신 이름).
@@ -806,18 +831,28 @@ function treeLabel(nodes, pick) {
  *
  * 나무에서 <b>'1학년'</b> 을 고르고 이것을 누르면 1학년 예순 명이 한 번에 간다.
  * 넣을 팀은 <b>이미 있는 것 중에서 고른다</b> — 새로 만드는 것은 팀 화면의 일이다.
+ *
+ * <b>한 사람만 넣을 수도 있다</b> — 표의 줄마다 달린 [팀에 넣기] 가 여기로 온다.
+ * 전학 온 아이 하나를 반 팀에 넣는 일이 학기 중에 제일 잦은데, 가지째로만 넣을 수
+ * 있으면 그 아이를 넣으려고 반 전체를 다시 넣게 된다. 그때는 숫자('1명') 대신
+ * <b>그 아이 이름</b>으로 말한다 — 계정 지우기 창과 같은 규칙이다.
  */
 async function openAssign(people, where) {
   const targets = people.filter(r => r.licensed);
   const g = await api('/api/groups');
   const teams = g.rows.filter(r => r.isTeam && r.groupId);
 
+  // 라이선스가 없어 걸러졌더라도 '한 사람을 지목했다' 는 사실은 그대로다.
+  // 그래서 targets 가 아니라 people 로 센다 — 아니면 까닭을 엉뚱하게 말하게 된다.
+  const one = people.length === 1 ? people[0] : null;
+
   veil(`
-    <h3>그룹에 넣기</h3>
-    <p><b>${esc(where || '고른 사람')}</b> — ${targets.length}명</p>
+    <h3>${one ? '팀에 넣기' : '그룹에 넣기'}</h3>
+    <p><b>${esc(where || '고른 사람')}</b>${one ? '' : ` — ${targets.length}명`}</p>
+    ${one ? `<p class="sub" style="margin-top:-10px">${esc(one.upn)}</p>` : ''}
 
     ${targets.length === 0 ? `<div class="card warn">
-      <b>넣을 수 있는 사람이 없습니다.</b>
+      <b>${one ? '이 사람은 팀에 넣어도 들어오지 못합니다.' : '넣을 수 있는 사람이 없습니다.'}</b>
       <div class="sub">라이선스가 없는 계정은 팀에 넣어도 들어오지 못합니다.</div>
     </div>` : ''}
 
@@ -837,21 +872,21 @@ async function openAssign(people, where) {
     </select>
 
     <div class="card" style="margin-top:14px">
-      <b>이미 들어 있는 사람은 건너뜁니다.</b>
+      <b>${one ? '이미 들어 있으면 그냥 넘어갑니다.' : '이미 들어 있는 사람은 건너뜁니다.'}</b>
       <div class="sub">여러 번 누르셔도 안전합니다. 로그인은 더 필요 없습니다.</div>
     </div>`}
 
-    <details class="tell">
+    ${one ? '' : `<details class="tell">
       <summary>누가 들어가는지 보기 (${targets.length}명)</summary>
       <div class="body">
         ${targets.slice(0, 300).map(r => `<span class="pill sys" style="margin:1px">${esc(r.name || r.upn)}</span>`).join(' ')}
         ${targets.length > 300 ? `<div class="sub" style="margin-top:8px">…그 밖에 ${targets.length - 300}명 더</div>` : ''}
       </div>
-    </details>
+    </details>`}
 
     <div class="acts">
       <button id="as-no">그만두기</button>
-      <button id="as-go" class="go" ${targets.length && teams.length ? '' : 'disabled'}>${targets.length}명 넣기</button>
+      <button id="as-go" class="go" ${targets.length && teams.length ? '' : 'disabled'}>${one ? '넣기' : `${targets.length}명 넣기`}</button>
     </div>`,
 
   (el, shut) => {
@@ -869,7 +904,9 @@ async function openAssign(people, where) {
       run(await api('/api/members/assign', {
         groupId, role,
         upns: targets.map(r => r.upn),
-        label: `${where || ''} ${targets.length}명 → ${team ? team.name : ''}`,
+        label: one
+          ? `${one.name || one.upn} → ${team ? team.name : ''}`
+          : `${where || ''} ${targets.length}명 → ${team ? team.name : ''}`,
       }), draw);
     };
   });
@@ -1453,7 +1490,7 @@ async function stock({ title, lede, kind }) {
       title: `${make.length}개를 만듭니다`,
       confirm: '만들기',
       body: `<p>없는 것만 만듭니다. 이미 있는 것은 건드리지 않습니다.
-             ${team ? '<br>팀을 만들려면 <b>로그인이 한 번 더</b> 필요합니다.<br><b>창은 저절로 뜨지 않습니다</b> — 진행 칸의 주소와 코드를 인터넷 창에 직접 넣으세요.' : ''}</p>
+             ${team ? '<br>팀을 만들려면 <b>로그인이 한 번 더</b> 필요합니다.<br><b>로그인 창을 먼저 띄워 봅니다.</b> 그 길이 막히면 진행 칸에 주소와 코드가 나오니, 그때 인터넷 창에 직접 넣으세요.' : ''}</p>
              <div class="wrap"><table>
                <thead><tr><th>이름</th><th>별칭</th><th>채널</th></tr></thead>
                <tbody>${make.map(r => `<tr>
@@ -1715,6 +1752,368 @@ async function tidy(what, alias) {
     if (!res.ok) { toast(res.message, true); return; }
     run(res, draw);
   }
+}
+
+// ── 고급 기능 ───────────────────────────────────────────────────────────
+/*
+  여기 둘은 학교 <b>전체</b>에 한 번 거는 설정이다. 반 하나, 사람 하나가 아니다.
+  그래서 다른 낱장과 순서를 다르게 둔다.
+
+    ① 지금 상태를 읽는다 (읽기만 한다)
+    ② 무엇이 바뀌는지 눈으로 본다
+    ③ 그 다음에 건다
+    ④ 되돌리는 길을 건 자리에 그대로 둔다
+
+  읽지 않으면 걸 수 없게 서버 쪽에서도 막았다. <b>되돌릴 자리를 모르는 채로 거는 것은
+  되돌릴 수 없는 것과 같기 때문이다</b> — 그 학교가 원래 어땠는지는 학교마다 다르다.
+*/
+
+const ACTS = 'display:flex;gap:8px;flex-wrap:wrap;margin-top:14px';
+
+PAGES['고급'] = async () => {
+  const adv = await api('/api/advanced');
+  const groups = await api('/api/groups');
+  const people = await api('/api/people');
+
+  // 고르개가 이 둘에 기댄다. 팀·그룹 낱장을 안 거치고 바로 여기로 와도 채워져야 한다.
+  state.groups = groups.rows || [];
+  state.adv = { people: people.rows || [] };
+
+  const c = adv.creation;
+  const t = adv.chat;
+
+  // 켜짐·꺼짐을 글로만 적으면 네 줄이 다 비슷해 보인다. 색을 준다.
+  const flag = (on, yes, no) => `<span class="pill ${on ? 'use' : 'stop'}">${on ? yes : no}</span>`;
+
+  $('#page').innerHTML = `
+    <h1>고급 기능</h1>
+    <p class="lede">여기 있는 것은 <b>학교 전체</b>에 걸리는 설정입니다 — 한 사람이나 한 팀이 아닙니다.
+    자주 하는 일이 아니어서 따로 모아 두었습니다.
+    <b>지금 상태를 먼저 보시고</b>, 무엇이 바뀌는지 확인하신 뒤에 거세요.</p>
+
+    <h2>학생이 팀을 못 만들게</h2>
+    <div class="card">
+      <p class="lede" style="margin:0 0 12px">
+        학교 테넌트의 기본값은 <b>누구나 팀을 만들 수 있음</b>입니다. 학생이 만든 팀은 명단에도 없고
+        담임도 모른 채 늘어납니다. 그렇다고 통째로 끄면 선생님도 못 만듭니다.
+        그래서 <b>고른 그룹에 든 사람만</b> 만들 수 있게 합니다.</p>
+
+      ${!c.read ? `<div class="card" style="display:flex;align-items:center;gap:14px">
+        <div class="grow">
+          <b>지금 어떤지 아직 안 읽었습니다.</b>
+          <div class="sub">읽기만 합니다 — 아무것도 바뀌지 않습니다. 권한을 허용하는 화면이 한 번 뜹니다.</div>
+        </div>
+        <button class="go" id="c-read">지금 상태 보기</button>
+      </div>` : `
+      <div class="card ${c.restricted ? '' : 'warn'}">
+        <b>${esc(c.message)}</b>
+        ${c.allowedGroupMissing
+          ? `<div class="sub">허용 그룹을 찾지 못했습니다 — 지워졌을 수 있습니다.
+             지금은 사실상 <b>전역 관리자만</b> 만들 수 있는 상태입니다.</div>`
+          : c.allowedGroupName
+          ? `<div class="sub">지금 만들 수 있는 사람 — <b>${esc(c.allowedGroupName)}</b> 에 든 사람</div>` : ''}
+      </div>
+
+      ${c.restricted ? `<div style="${ACTS}">
+        <button id="c-change">허용 그룹 바꾸기</button>
+        <button id="c-open" class="bad">제한 풀기</button>
+        <button id="c-read">다시 읽기</button>
+      </div>` : `
+      <label class="lbl">누가 만들 수 있게 할까요?</label>
+      ${creationPicker('')}
+      <div style="${ACTS}">
+        <button id="c-apply" class="go">제한 걸기</button>
+        <button id="c-read">다시 읽기</button>
+      </div>`}`}
+    </div>
+
+    <h2>학생끼리 채팅 못 하게</h2>
+    <div class="card">
+      <p class="lede" style="margin:0 0 12px">
+        학교가 채팅을 통째로 끄면 <b>아이가 선생님에게 조용히 물어볼 길</b>까지 함께 닫힙니다.
+        그렇다고 열어 두면 학생끼리 무엇을 주고받는지 아무도 모릅니다.
+        <b>감독 채팅</b>은 그 사이를 엽니다.</p>
+
+      <div class="wrap" style="max-width:520px"><table>
+        <thead><tr><th>누가 → 누구에게</th><th>새 채팅</th></tr></thead>
+        <tbody>
+          <tr><td>학생 → <b>학생</b></td><td><span class="pill stop">안 됩니다</span> 이것을 막는 것이 목적입니다</td></tr>
+          <tr><td>학생 → 교사</td><td><span class="pill use">됩니다</span> 아이가 조용히 물어볼 길</td></tr>
+          <tr><td>교사 → 학생</td><td><span class="pill use">됩니다</span></td></tr>
+          <tr><td>교사 → 교사</td><td><span class="pill use">됩니다</span></td></tr>
+        </tbody>
+      </table></div>
+
+      ${!t.read ? `<div class="card" style="display:flex;align-items:center;gap:14px;margin-top:14px">
+        <div class="grow">
+          <b>지금 어떤지 아직 안 읽었습니다.</b>
+          <div class="sub">읽기만 합니다 — 아무것도 바뀌지 않습니다.
+          여기서 읽은 값이 나중에 <b>되돌릴 자리</b>가 됩니다. 팀 로그인이 한 번 필요합니다.</div>
+        </div>
+        <button class="go" id="t-read">지금 상태 보기</button>
+      </div>` : `
+      <div class="card ${t.supervised ? '' : 'warn'}" style="margin-top:14px">
+        <b>${esc(t.message)}</b>
+      </div>
+
+      <div class="wrap" style="max-width:520px"><table>
+        <thead><tr><th>지금 설정</th><th></th></tr></thead>
+        <tbody>
+          <tr><td>채팅</td><td>${flag(t.allowUserChat, '켜짐', '꺼짐')}</td></tr>
+          <tr><td>그 밖의 모두에게 주는 역할</td><td>${t.globalRole
+            ? `<span class="pill ${t.globalRole === 'Restricted' ? 'use' : 'stop'}">${esc(t.globalRole)}</span>`
+            : '<span class="sub">모름</span>'}</td></tr>
+          <tr><td>감독(역할에 따른 채팅)</td><td>${flag(t.roleBased, '켜짐', '꺼짐')}</td></tr>
+          <tr><td>개인 통화</td><td>${flag(!t.privateCalling, '막힘', '열림')}</td></tr>
+          <tr><td>교사 정책(EduFaculty)</td><td>${t.faculty
+            ? '<span class="pill use">있음</span>' : '<span class="sub">아직 없음</span>'}</td></tr>
+        </tbody>
+      </table></div>
+
+      <div style="${ACTS}">
+        ${t.supervised
+          ? `<button id="t-revert" class="bad">되돌리기</button><button id="t-apply">교사 명단 다시 걸기</button>`
+          : `<button id="t-apply" class="go">감독 채팅 걸기</button>`}
+        <button id="t-read">다시 읽기</button>
+      </div>
+
+      <div class="sub" style="margin-top:10px">
+        이미 만들어져 있는 학생끼리의 방은 <b>그대로 남습니다</b> — 막는 것과 지우는 것은 다른 일입니다.
+        지우는 것은 권한이 훨씬 넓어야 해서 여기 넣지 않았습니다(<code>docs/teams-채팅-통제.md</code>).
+      </div>`}
+    </div>`;
+
+  const read = async (path) => run(await api(path, {}), draw);
+
+  const cRead = $('#c-read'); if (cRead) cRead.onclick = () => read('/api/advanced/creation/read');
+  const tRead = $('#t-read'); if (tRead) tRead.onclick = () => read('/api/advanced/chat/read');
+
+  const cApply = $('#c-apply');
+  if (cApply) cApply.onclick = () => applyCreation($('#c-group'));
+
+  const cChange = $('#c-change');
+  if (cChange) cChange.onclick = () => openCreationPick(c);
+
+  const cOpen = $('#c-open');
+  if (cOpen) cOpen.onclick = async () => {
+    const yes = await ask({
+      title: '팀 만들기 제한 풀기',
+      confirm: '풀기', danger: true,
+      body: `<p>다시 <b>누구나</b> 팀을 만들 수 있게 됩니다 — 학생도 포함입니다.</p>
+             <p class="sub">이미 만들어진 팀은 그대로 있습니다.</p>`,
+    });
+    if (!yes) return;
+    run(await api('/api/advanced/creation/apply', { restrict: false }), draw);
+  };
+
+  const tApply = $('#t-apply'); if (tApply) tApply.onclick = () => openChatApply();
+  const tRevert = $('#t-revert'); if (tRevert) tRevert.onclick = () => openChatRevert(t.before);
+};
+
+/** 허용 그룹 고르개. 팀·그룹 낱장이 이미 아는 것 중에서 고른다. */
+function creationPicker(pickedId) {
+  const rows = (state.groups || []).filter(r => r.groupId);
+
+  return `<select id="c-group" style="width:100%;max-width:520px">
+      <option value="">아무도 — 전역 관리자만 만들 수 있게 합니다</option>
+      ${rows.map(r => `<option value="${esc(r.groupId)}" ${r.groupId === pickedId ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}
+    </select>
+    <div class="sub" style="margin-top:6px">교직원 그룹이 있으면 그것을 고르세요.
+    없으면 <b>'아무도'</b> 로 두셔도 됩니다 — teavel 이 반 팀을 만드는 일은 전역 관리자로 하므로 그대로 됩니다.</div>`;
+}
+
+async function applyCreation(sel) {
+  const id = sel ? sel.value : '';
+  const name = sel && sel.selectedIndex > 0 ? sel.options[sel.selectedIndex].text : '';
+
+  const yes = await ask({
+    title: '팀 만들기 제한 걸기',
+    confirm: '걸기',
+    body: id
+      ? `<p><b>${esc(name)}</b> 에 든 사람만 팀·그룹을 만들 수 있게 됩니다.</p>
+         <p class="sub">그 그룹에서 빠진 선생님은 못 만들게 됩니다. 같은 자리에서 언제든 푸실 수 있습니다.</p>`
+      : `<p><b>전역 관리자만</b> 팀·그룹을 만들 수 있게 됩니다.</p>
+         <p class="sub">선생님들도 스스로 만들지 못하게 됩니다. 같은 자리에서 언제든 푸실 수 있습니다.</p>`,
+  });
+  if (!yes) return;
+
+  run(await api('/api/advanced/creation/apply',
+    { restrict: true, allowedGroupId: id, allowedGroupName: name }), draw);
+}
+
+function openCreationPick(c) {
+  veil(`
+    <h3>허용 그룹 바꾸기</h3>
+    <p>지금은 ${c.allowedGroupName ? `<b>${esc(c.allowedGroupName)}</b>` : '<b>전역 관리자</b>'} 만 만들 수 있습니다.</p>
+    <label class="lbl">누가 만들 수 있게 할까요?</label>
+    ${creationPicker(c.allowedGroupId)}
+    <div class="acts">
+      <button id="cp-no">그만두기</button>
+      <button id="cp-go" class="go">바꾸기</button>
+    </div>`,
+
+  (el, shut) => {
+    $('#cp-no', el).onclick = shut;
+    $('#cp-go', el).onclick = () => { const sel = $('#c-group', el); shut(); applyCreation(sel); };
+  });
+}
+
+/**
+ * 감독 채팅을 걸기 전에 <b>누가 Full 을 받는지</b> 사람이 눈으로 본다.
+ *
+ * 이 설정의 위험은 이 명단 하나에 다 들어 있다.
+ * 교사가 빠지면 → 그 선생님이 학생에게 말을 못 건다. 불편하지만 안전하다.
+ * 학생이 잘못 들어가면 → <b>그 학생이 전교생에게 말을 걸 수 있다.</b> 이것만 막으면 된다.
+ *
+ * 그래서 학생을 목록에서 빼 버리지 않고 <b>보이게 두고 안 고른 채</b> 둔다.
+ * 감춰 두면 잘못 분류된 사람을 영영 못 찾고, 관리자는 무엇을 거르고 있는지도 모른다.
+ */
+function openChatApply() {
+  const all = (state.adv.people || []).filter(p => p.licensed && !p.outsider);
+  const pick = new Set(all.filter(p => p.role === '교사').map(p => p.upn));
+
+  if (all.length === 0) {
+    veil(`<h3>사람 목록이 먼저입니다</h3>
+      <p>누구를 교사로 풀지는 사람 목록에서 고릅니다.</p>
+      <p class="sub">구성원 낱장에서 [지금 읽기] 를 한 번 누르시면 됩니다.</p>
+      <div class="acts"><button id="go" class="go">구성원으로 가기</button></div>`,
+    (el, shut) => { $('#go', el).onclick = () => { shut(); location.hash = '#/구성원'; }; });
+    return;
+  }
+
+  veil(`
+    <h3>누가 학생에게 먼저 말을 걸 수 있게 할까요</h3>
+
+    <div class="card warn">
+      <b>이 설정의 위험은 이 명단 하나에 다 들어 있습니다.</b>
+      <div class="sub">
+        선생님이 빠지면 — 그분이 학생에게 먼저 말을 못 겁니다. 불편하지만 안전합니다.<br>
+        <b>학생이 잘못 들어가면 — 그 학생이 전교생에게 말을 걸 수 있습니다.</b>
+      </div>
+    </div>
+
+    <p class="sub">라이선스 묶음으로 가른 것이라 <b>틀릴 수 있습니다.</b> 학생도 감추지 않고 그대로 두었으니,
+    한 번 훑어보시고 잘못 들어간 사람만 빼 주세요. 고르지 않은 사람은 전부 '교사에게만 말 걸기' 가 됩니다.</p>
+
+    <input type="search" id="ca-q" placeholder="이름 · 아이디로 찾기" style="width:100%">
+    <div id="ca-warn"></div>
+
+    <div id="ca-list" style="max-height:44vh;overflow-y:auto;border:1px solid var(--line);margin-top:8px"></div>
+
+    <label style="display:flex;align-items:center;gap:8px;margin-top:14px">
+      <input type="checkbox" id="ca-calls" checked>
+      <span>통화도 같이 막습니다 — <b>채팅만 막으면 음성·영상 통화로 그대로 새 나갑니다.</b></span>
+    </label>
+
+    <div class="acts">
+      <button id="ca-no">그만두기</button>
+      <button id="ca-go" class="go">걸기</button>
+    </div>`,
+
+  (el, shut) => {
+    const list = $('#ca-list', el);
+    const q = $('#ca-q', el);
+    const go = $('#ca-go', el);
+
+    paint();
+
+    q.oninput = paint;
+    $('#ca-no', el).onclick = shut;
+
+    go.onclick = async () => {
+      const teachers = Array.from(pick);
+      if (teachers.length === 0) { toast('한 명도 안 고르시면 학생이 선생님에게도 말을 못 겁니다.', true); return; }
+
+      const calls = $('#ca-calls', el).checked;
+      shut();
+
+      run(await api('/api/advanced/chat/apply', { teachers, blockCalls: calls }), draw);
+    };
+
+    function paint() {
+      const want = q.value.trim();
+      const rows = all.filter(p => !want || p.name.includes(want) || p.upn.includes(want));
+
+      list.innerHTML = rows.slice(0, 400).map(p => `
+        <label style="display:flex;align-items:center;gap:10px;padding:6px 10px;border-bottom:1px solid var(--line)">
+          <input type="checkbox" data-upn="${esc(p.upn)}" ${pick.has(p.upn) ? 'checked' : ''}>
+          <span class="grow" style="flex:1">${esc(p.name) || esc(p.upn)}
+            <span class="sub">${esc(p.upn)}</span></span>
+          <span class="pill ${p.role === '교사' ? 'use' : p.role === '학생' ? 'new' : 'sys'}">${esc(p.role)}</span>
+        </label>`).join('')
+        + (rows.length > 400 ? `<div class="sub" style="padding:8px 10px">앞의 400명만 보여 드립니다. 위에서 찾아 주세요.</div>` : '');
+
+      $$('#ca-list input[type=checkbox]').forEach(b => b.onchange = () => {
+        if (b.checked) pick.add(b.dataset.upn); else pick.delete(b.dataset.upn);
+        say();
+      });
+
+      say();
+    }
+
+    // 고른 사람 중에 학생이 있으면 그 자리에서 말한다. 걸고 나서 알면 늦다.
+    function say() {
+      const students = all.filter(p => pick.has(p.upn) && p.role === '학생');
+
+      $('#ca-warn', el).innerHTML = students.length
+        ? `<div class="card bad" style="margin-top:10px">
+             <b>학생으로 보이는 사람이 ${students.length}명 들어 있습니다.</b>
+             <div class="sub">${students.slice(0, 12).map(p => esc(p.name || p.upn)).join(' · ')}${students.length > 12 ? ' …' : ''}</div>
+             <div class="sub">이대로 걸면 이 사람들이 전교생에게 말을 걸 수 있습니다.</div>
+           </div>`
+        : '';
+
+      go.textContent = `${pick.size}명으로 걸기`;
+    }
+  });
+}
+
+/** 되돌리기. 처음 읽었던 값이 그대로 기본값이 된다. */
+function openChatRevert(before) {
+  const b = before || { allowUserChat: false, globalRole: '', roleBased: false, privateCalling: true };
+
+  veil(`
+    <h3>학생 채팅 통제 되돌리기</h3>
+    <p>이 화면을 처음 열었을 때 읽어 둔 값으로 돌립니다.</p>
+
+    <div class="wrap"><table>
+      <thead><tr><th>설정</th><th>되돌아갈 값</th></tr></thead>
+      <tbody>
+        <tr><td>채팅</td><td>${b.allowUserChat ? '켬' : '끔'}</td></tr>
+        <tr><td>그 밖의 모두에게 주는 역할</td><td>${esc(b.globalRole) || '<span class="sub">건드리지 않음</span>'}</td></tr>
+        <tr><td>감독(역할에 따른 채팅)</td><td>${b.roleBased ? '켬' : '끔'}</td></tr>
+        <tr><td>개인 통화</td><td>${b.privateCalling ? '열림' : '막힘'}</td></tr>
+      </tbody>
+    </table></div>
+
+    ${before ? '' : `<div class="card warn">
+      <b>처음 값을 못 읽었습니다.</b>
+      <div class="sub">화면을 새로 여신 것 같습니다. 위의 값은 문서의 기본 되돌리기 값이라
+      이 학교가 원래 쓰던 값과 다를 수 있습니다. 잘 모르시겠으면 [지금 상태 보기] 로 먼저 확인해 주세요.</div>
+    </div>`}
+
+    <div class="card">
+      <b>교사 정책은 지우지 않습니다.</b>
+      <div class="sub">감독을 끄면 효력이 없어지고, 다시 켜실 때 그대로 쓰입니다.</div>
+    </div>
+
+    <div class="acts">
+      <button id="cr-no">그만두기</button>
+      <button id="cr-go" class="go">되돌리기</button>
+    </div>`,
+
+  (el, shut) => {
+    $('#cr-no', el).onclick = shut;
+    $('#cr-go', el).onclick = async () => {
+      shut();
+      run(await api('/api/advanced/chat/revert', {
+        allowUserChat: b.allowUserChat,
+        globalRole: b.globalRole,
+        roleBased: b.roleBased,
+        privateCalling: b.privateCalling,
+      }), draw);
+    };
+  });
 }
 
 // ── 나가기 ──────────────────────────────────────────────────────────────

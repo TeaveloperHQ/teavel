@@ -59,8 +59,19 @@
 
 * { box-sizing: border-box; }
 
+/*
+  <b>창 전체는 구르지 않는다.</b> 구르는 곳은 안쪽에 따로 둔다.
+
+  창이 통째로 구르면 제목 · 명령 줄 · 왼쪽 나무가 표를 따라 위로 사라진다.
+  500명짜리 표에서 아래쪽 사람을 보다가 단추를 누르려면 그때마다 맨 위로
+  되돌아 올라가야 했다. 관리 센터도 이렇게 되어 있다 — 틀은 서 있고 목록만 구른다.
+*/
 body {
   margin: 0;
+  height: 100vh;
+  height: 100dvh;
+  display: flex; flex-direction: column;
+  overflow: hidden;
   font: 14px/1.5 "Segoe UI", "맑은 고딕", "Malgun Gothic", system-ui, sans-serif;
   color: var(--ink);
   background: var(--canvas);
@@ -79,6 +90,7 @@ b, strong { font-weight: 600; }
 /* ── 맨 위 줄 (SuiteHeader) ────────────────────────────────────────── */
 
 #suite {
+  flex: none;
   display: flex; align-items: center; gap: 12px;
   height: 48px; padding: 0 16px;
   background: var(--suite); color: #fff;
@@ -96,6 +108,7 @@ b, strong { font-weight: 600; }
 /* ── 알림 띠 (MessageBar) ──────────────────────────────────────────── */
 
 .msg {
+  flex: none;
   display: flex; align-items: flex-start; gap: 10px;
   padding: 9px 14px;
   background: var(--info-bg);
@@ -112,12 +125,19 @@ b, strong { font-weight: 600; }
 
 /* ── 뼈대 ──────────────────────────────────────────────────────────── */
 
-#shell { display: flex; align-items: stretch; min-height: calc(100vh - 48px); }
+/*
+  위 두 띠(#suite · .msg) 아래 남은 높이를 그대로 받는다.
+
+  min-height:0 이 있어야 한다 — 없으면 안쪽 표가 길 때 뼈대가 같이 늘어나고,
+  그러면 '안쪽에서 구른다' 가 무너져 창이 통째로 구르던 때로 되돌아간다.
+*/
+#shell { flex: 1; min-height: 0; display: flex; align-items: stretch; }
 
 #side {
   width: 228px; flex: none;
   display: flex; flex-direction: column;
   padding: 8px 0 12px;
+  overflow-y: auto;
   background: var(--surface);
   border-right: 1px solid var(--line);
 }
@@ -146,16 +166,46 @@ a.nav.on { background: var(--hover); border-left-color: var(--brand); font-weigh
 #side .foot { padding: 0 12px; }
 #side .foot button { width: 100%; margin-top: 6px; }
 
-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-#page { flex: 1; padding: 20px 24px 80px; }
+main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+
+/* 낱장이 통째로 길면 여기서 구른다. 명단 띠는 이 밖에 있어 늘 제자리에 남는다. */
+#page { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px 80px; }
+
+/*
+  표가 주인공인 낱장(구성원). 낱장을 창 높이에 맞추고 <b>표만</b> 구르게 한다 —
+  제목 · 명령 줄 · 왼쪽 나무는 서 있다. 사람을 고르는 곳과 그 사람에게 할 일을
+  고르는 곳이 <b>동시에 보여야</b> 손이 이어진다.
+
+  창이 낮아 표가 앉을 자리(260px)조차 안 나오면 그때는 낱장째 구르게 둔다.
+  잘라 버리면 아래쪽에 아예 손이 닿지 않는다 — 그때도 명령 줄은 붙어 따라온다.
+*/
+/* 아래 80px 은 진행 칸(#drawer)이 마지막 줄을 가리지 말라고 비워 둔 자리다.
+   여기서는 표가 스스로 구르므로 그 자리를 표에게 준다 — 안 그러면 표 밑이 텅 빈다. */
+#page.fill { display: flex; flex-direction: column; padding-bottom: 20px; }
+#page.fill .split { flex: 1; min-height: 260px; }
+#page.fill .tree { max-height: none; }
+#page.fill .wrap { overflow: auto; }
+
+/* 표가 구르면 칸 이름이 먼저 사라진다. 어느 칸이 무엇인지 모른 채 500줄을 본다. */
+#page.fill thead th {
+  position: sticky; top: 0; z-index: 2;
+  /* 칸 사이 선을 합쳐 그리는 표(border-collapse)에서는 붙박이 th 의 아래 선이
+     같이 굴러가 버린다. 그래서 선을 안쪽 그림자로 한 번 더 그어 둔다. */
+  box-shadow: inset 0 -1px 0 var(--line-2);
+}
+
 .loading { color: var(--ink-2); padding: 40px 0; }
 
 /* ── 명단 띠 ───────────────────────────────────────────────────────── */
 /*
   명단은 '단계' 가 아니라 '상태' 다 — 구성원·팀 낱장이 전부 여기에 기댄다.
   한 낱장 안에 넣어 두면 나머지에서 "명단부터 올리세요" 라고만 하고 갈 곳이 없어진다.
+
+  구르는 곳(#page) <b>밖</b>에 두었으므로 무엇을 내려 보든 제자리에 남는다.
+  '지금 어느 명단으로 일하고 있는지' 는 일하는 내내 보여야 하는 것이다.
 */
 #roster-bar {
+  flex: none;
   display: flex; align-items: center; gap: 12px;
   padding: 9px 24px;
   background: var(--info-bg);
@@ -169,8 +219,15 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 /*
   목록 위의 가로줄. 관리 센터에는 어느 목록에나 이것이 있어서, 관리자는
   '할 수 있는 일은 표 위에 있다' 를 이미 몸에 익히고 온다.
+
+  <b>여기에 동작 단추가 들어 있으므로 목록을 내려도 따라와야 한다.</b> 500명짜리
+  표에서 아래쪽 사람을 보다가 [차단]을 누르려고 맨 위까지 올라가지는 않는다.
+
+  구성원 낱장은 아예 구르지 않으므로(#page.fill) 이 규칙이 할 일이 없다.
+  팀·그룹처럼 낱장째 구르는 곳에서만 붙는다 — 그때의 기준은 창이 아니라 #page 다.
 */
 .commands {
+  position: sticky; top: 0; z-index: 5;
   display: flex; align-items: center; gap: 2px; flex-wrap: wrap;
   background: var(--surface);
   border: 1px solid var(--line); border-bottom: 0;
