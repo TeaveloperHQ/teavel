@@ -524,9 +524,13 @@ PAGES['한눈에'] = async () => {
 /**
  * 왼쪽 나무를 짓는다 — 교사 / 학생(학년 · 반) / 그 밖.
  *
- * 칸마다 걸개를 두는 것보다 이쪽이 낫다. 값을 미리 알아야 칠 수 있는 상자와 달리,
- * 쓸 수 있는데, 나무는 열어 보면 그 학교에 무엇이 있는지가 그대로 나온다.
+ * 칸마다 거르개를 다는 것보다 이쪽이 낫다. 거르개는 <b>무엇을 칠 수 있는지 미리
+ * 알아야</b> 쓸 수 있는데, 나무는 열어 보면 그 학교에 무엇이 있는지가 그대로 나온다.
  * 관리자가 아는 말('3학년 2반')이 그대로 가지 이름이 된다.
+ *
+ * <b>여기는 찾아보는 곳이지 고르는 곳이 아니다.</b> 무엇에 일을 걸지는 표의 칸이
+ * 정한다. 예전에는 이 나무가 곧 대상이어서, 찾던 말로 한 줄만 남은 화면에서
+ * [차단] 을 누르면 그 반 전체가 차단됐다 — 보이는 것과 눌리는 것이 달랐다.
  */
 function peopleTree(rows) {
   const kids = [];
@@ -608,12 +612,24 @@ PAGES['구성원'] = async () => {
   state.pick = state.pick || 'all';
   state.open = state.open || new Set(['all', 'role:학생']);
 
+  // 칸을 친 사람들. 명령 줄의 단추가 전부 이것을 대상으로 삼는다.
+  state.sel = state.sel || new Set();
+
+  // 라이선스를 <b>한 사람도</b> 못 읽었으면 팀에 안 붙은 것이다.
+  //
+  // 붙어 있는데 몇 사람만 비는 것과는 다른 일이다 — 그건 그 사람에게 팀 라이선스가
+  // 없는 것이라 '모름' 이 맞는 말이다. 전원이 '모름' 일 때만 붙으라고 권한다.
+  const noLicense = p.read && state.people.length > 0
+    && state.people.every(r => r.license === '모름');
+
   const tree = peopleTree(state.people);
 
   $('#page').innerHTML = `
     <h1>구성원</h1>
     <p class="lede">
-      학교 테넌트에 있는 사람 전부입니다. 왼쪽에서 <b>교사 · 학년 · 반</b>을 열어 보시면 됩니다.
+      학교 테넌트에 있는 사람 전부입니다.
+      왼쪽 <b>교사 · 학년 · 반</b>은 <b>찾아보는 곳</b>이고,
+      무엇을 할지는 <b>표의 칸을 쳐서</b> 고르십니다 — 머리줄의 칸을 치면 지금 보이는 사람이 한꺼번에 잡힙니다.
       ${p.hasRoster ? '' : '학년·반은 표시 이름의 학번에서 알아냈습니다 — 명단을 올리시면 더 정확해집니다.'}
     </p>
 
@@ -627,6 +643,17 @@ PAGES['구성원'] = async () => {
       <button class="go" id="readppl">지금 읽기</button>
     </div>`}
 
+    ${!noLicense ? '' : `<div class="card warn" style="display:flex;align-items:center;gap:14px">
+      <div class="grow">
+        <b>라이선스 칸이 비어 있습니다.</b>
+        <div class="sub">라이선스는 <b>팀(Teams)에만</b> 있습니다. 명부는 메일·그룹으로 읽기 때문에,
+        읽는 그때 팀에 붙어 있지 않으면 이 칸이 통째로 빕니다.
+        <b>명부 한 번 보려고 로그인을 두 번 시키지 않으려고</b> 저절로 붙지는 않습니다.
+        누르시면 팀에 한 번 붙고 다시 읽습니다 — 교사·학생 갈래도 그만큼 정확해집니다.</div>
+      </div>
+      <button class="go" id="withteams">팀에 붙고 다시 읽기</button>
+    </div>`}
+
     ${!p.read || p.scanned ? '' : `<div class="card warn" style="display:flex;align-items:center;gap:14px">
       <div class="grow">
         <b>누가 어느 팀에 있는지 아직 안 읽었습니다.</b>
@@ -638,7 +665,7 @@ PAGES['구성원'] = async () => {
 
     <div class="commands">
       <button class="cmd" id="bulk"><span class="i">&#xE710;</span> 명단으로 학생 넣기</button>
-      <button class="cmd" id="assign"><span class="i">&#xE902;</span> 그룹에 넣기</button>
+      <button class="cmd" id="assign"><span class="i">&#xE902;</span> 팀(그룹)에 넣기</button>
       <button class="cmd" id="pw"><span class="i">&#xE192;</span> 비밀번호 재설정</button>
       <button class="cmd bad" id="block"><span class="i">&#xE72E;</span> 차단</button>
       <button class="cmd" id="unblock"><span class="i">&#xE785;</span> 차단 풀기</button>
@@ -653,6 +680,7 @@ PAGES['구성원'] = async () => {
       <div class="grip" id="tree-grip" title="끌어서 너비를 바꾸실 수 있습니다"></div>
       <div class="wrap"><table>
         <thead><tr>
+          <th class="tight"><input type="checkbox" id="all" title="지금 보이는 사람 전부 고르기"></th>
           <th class="sortable" data-sort="name">표시 이름 <span class="arrow" data-arrow="name"></span></th>
           <th class="sortable" data-sort="upn">ID <span class="arrow" data-arrow="upn"></span></th>
           <th class="sortable" data-sort="license">라이선스 <span class="arrow" data-arrow="license"></span></th>
@@ -685,21 +713,51 @@ PAGES['구성원'] = async () => {
     });
   }
 
-  // 지금 왼쪽 나무에서 고른 가지가 그대로 대상이 된다 —
-  // '1학년' 을 열어 두고 누르면 1학년 전체고, '3학년 2반' 이면 그 반이다.
-  const branch = () => state.people.filter(r => inBranch(r, state.pick));
+  /*
+    <b>단추의 대상은 '칸을 친 사람' 이다.</b>
 
-  $('#pw').onclick = () => openPassword(branch(), treeLabel(tree, state.pick));
-  $('#assign').onclick = () => openAssign(branch(), treeLabel(tree, state.pick));
-  $('#block').onclick = () => openBlock(branch(), treeLabel(tree, state.pick), true);
-  $('#unblock').onclick = () => openBlock(branch(), treeLabel(tree, state.pick), false);
-  $('#del').onclick = () => openRemove(branch(), treeLabel(tree, state.pick));
+    예전에는 왼쪽 나무에서 고른 가지 전체였다. 그래서 '홍길동' 을 찾아 한 줄만 남은
+    화면에서 [차단] 을 누르면 그 반 전체가 차단됐다 — 보이는 것과 눌리는 것이 달랐다.
+
+    반 전체를 하시려는 경우는 그대로 살아 있다. 반을 고르고 머리줄의 칸 하나만 치면
+    그 반이 통째로 잡힌다. 다른 점은 <b>무엇이 잡혔는지가 눈에 보인다</b>는 것뿐이다.
+  */
+  const picked = () => state.people.filter(r => state.sel.has(r.upn));
+
+  // 일을 적어 둘 이름. 가지를 통째로 고르신 것이면 '3학년 2반' 이라고 적는 편이
+  // '고른 사람 29명' 보다 낫다 — 나중에 진행 기록을 볼 때 무엇을 했는지가 남는다.
+  const where = () => {
+    // 한 사람이면 그 사람 이름으로 말한다. 창들이 대상이 하나일 때 숫자 대신
+    // 이름으로 묻게 되어 있는데, '고른 사람 — 1명' 이라고 적으면 그 문이 헐거워진다.
+    if (state.sel.size === 1) {
+      const one = state.people.find(r => state.sel.has(r.upn));
+      if (one) return one.name || one.upn;
+    }
+
+    const inBranchNow = state.people.filter(r => inBranch(r, state.pick));
+    const whole = inBranchNow.length > 0 && inBranchNow.every(r => state.sel.has(r.upn));
+
+    return whole && state.sel.size === inBranchNow.length
+      ? treeLabel(tree, state.pick)
+      : '고른 사람';
+  };
+
+  $('#pw').onclick = () => openPassword(picked(), where());
+  $('#assign').onclick = () => openAssign(picked(), where());
+  $('#block').onclick = () => openBlock(picked(), where(), true);
+  $('#unblock').onclick = () => openBlock(picked(), where(), false);
+  $('#del').onclick = () => openRemove(picked(), where());
 
   const scan = $('#scan');
   if (scan) scan.onclick = async () => run(await api('/api/classes/scan', {}), draw);
 
   const readppl = $('#readppl');
   if (readppl) readppl.onclick = async () => run(await api('/api/people/read', {}), draw);
+
+  // 팀에 붙은 뒤 읽는다. 라이선스는 이 길로만 채워진다.
+  const withteams = $('#withteams');
+  if (withteams) withteams.onclick = async () =>
+    run(await api('/api/people/read', { withTeams: true }), draw);
 
   $$('th.sortable').forEach(th => th.onclick = () => {
     const key = th.dataset.sort;
@@ -723,6 +781,14 @@ PAGES['구성원'] = async () => {
     $$('#tree [data-node]').forEach(el => el.onclick = () => {
       state.pick = el.dataset.node;
       state.open.add(state.pick);
+
+      // 가지를 옮기면 고른 것을 푼다.
+      //
+      // 1학년에서 서른 명을 쳐 두고 3학년으로 옮긴 뒤 [지우기] 를 누르면, 화면에는
+      // 3학년이 떠 있는데 지워지는 것은 1학년이다. <b>보이는 것과 눌리는 것이
+      // 달라지는 자리는 여기 하나뿐이라</b> 여기서 끊는다.
+      state.sel.clear();
+
       paintTree();
       paint();
     });
@@ -757,13 +823,11 @@ PAGES['구성원'] = async () => {
       s.textContent = s.dataset.arrow === key ? (dir > 0 ? '▲' : '▼') : '';
     });
 
-    $('#count').textContent = `${rows.length}명`
-      + (rows.length !== state.people.length ? ` (전체 ${state.people.length}명)` : '');
-
     $('#rows').innerHTML = rows.length === 0
-      ? `<tr><td colspan="6" class="sub">여기에 든 사람이 없습니다.</td></tr>`
+      ? `<tr><td colspan="7" class="sub">여기에 든 사람이 없습니다.</td></tr>`
       : rows.slice(0, 500).map(r => `
         <tr class="${r.licensed ? '' : 'dim'}">
+          <td class="tight"><input type="checkbox" data-sel="${esc(r.upn)}" ${state.sel.has(r.upn) ? 'checked' : ''}></td>
           <td class="name">${esc(r.name) || '<span class="pill stop">비어 있음</span>'}
               ${r.outsider ? '<span class="pill sys">학교 밖</span>' : ''}
               ${r.blocked === '1' ? '<span class="pill stop">차단됨</span>' : ''}</td>
@@ -777,27 +841,57 @@ PAGES['구성원'] = async () => {
               ? r.groups.map(g => `<span class="pill sys" style="margin:1px">${esc(g)}</span>`).join(' ')
               : `<span class="sub">${p.scanned ? '없음' : '아직 안 읽음'}</span>`}</td>
           <td class="tight sub">${esc(r.created) || '모름'}</td>
-          <td class="tight" style="white-space:nowrap"><button class="tiny" data-put="${esc(r.upn)}" title="이 사람만 팀에 넣습니다"><span class="i">&#xE902;</span> 팀에 넣기</button> <button class="tiny" data-upn="${esc(r.upn)}"><span class="i"></span> 이름 바꾸기</button> <button class="tiny bad" data-del="${esc(r.upn)}" title="이 사람의 계정을 지웁니다"><span class="i"></span></button></td>
+          <td class="tight" style="white-space:nowrap"><button class="tiny" data-upn="${esc(r.upn)}"><span class="i"></span> 이름 바꾸기</button></td>
         </tr>`).join('')
-        + (rows.length > 500 ? `<tr><td colspan="6" class="sub">앞의 500명만 보여 드립니다. 왼쪽에서 반을 골라 주세요.</td></tr>` : '');
+        + (rows.length > 500 ? `<tr><td colspan="7" class="sub">앞의 500명만 보여 드립니다. 왼쪽에서 반을 골라 주세요.</td></tr>` : '');
 
-    // 한 사람만 팀에 넣기.
+    // ── 고르기 ──
     //
-    // 위 명령 줄의 [그룹에 넣기] 는 <b>왼쪽 나무에서 고른 가지 전체</b>가 대상이다.
-    // 그래서 전학 온 아이 하나를 3학년 2반에 넣으려면 그 반 스물아홉 명을 함께
-    // 다시 넣어야 했다(이미 든 사람은 건너뛰니 탈은 안 나지만, 관리자는 스물아홉
-    // 명이 적힌 창을 보고 손을 멈춘다). 사람은 줄에서 고르므로 문도 줄에 단다.
-    $$('#rows button[data-put]').forEach(b => b.onclick = () => {
-      const who = state.people.find(x => x.upn === b.dataset.put);
-      if (who) openAssign([who], who.name || who.upn);
+    // 머리줄의 칸은 <b>지금 보이는 사람 전부</b>에 걸린다. 500명만 그려도 걸러진
+    // 사람 전부가 잡힌다 — 화면에 안 보이는 것까지 잡히므로 고른 수를 명령 줄에 적는다.
+    $$('#rows input[data-sel]').forEach(b => b.onchange = () => {
+      if (b.checked) state.sel.add(b.dataset.sel); else state.sel.delete(b.dataset.sel);
+      after();
     });
 
-    // 한 사람만 지우기. 왼쪽 나무로 고르는 것과 같은 창으로 가고,
-    // 대상이 한 사람이므로 창이 스스로 문을 바꿔 단다(숫자 대신 이름).
-    $$('#rows button[data-del]').forEach(b => b.onclick = () => {
-      const who = state.people.find(x => x.upn === b.dataset.del);
-      if (who) openRemove([who], who.name || who.upn);
-    });
+    const all = $('#all');
+    all.onchange = () => {
+      if (all.checked) rows.forEach(r => state.sel.add(r.upn));
+      else rows.forEach(r => state.sel.delete(r.upn));
+      paint();
+    };
+
+    after();
+
+    // 머리줄 칸의 모양과 단추가 눌리는지를 맞춘다.
+    function after() {
+      const on = rows.filter(r => state.sel.has(r.upn)).length;
+
+      all.checked = rows.length > 0 && on === rows.length;
+
+      // 반만 고른 것을 '안 고름' 으로 보여 주면, 한 번 눌렀을 때 풀릴지 잡힐지 모른다.
+      all.indeterminate = on > 0 && on < rows.length;
+
+      // 아무도 안 골랐으면 누를 것이 없다. 눌리는데 아무 일도 안 일어나는 것보다,
+      // 눌리지 않는 편이 '먼저 고르라' 는 말을 대신한다.
+      ['#assign', '#pw', '#block', '#unblock', '#del'].forEach(id => {
+        const b = $(id);
+        if (b) b.disabled = state.sel.size === 0;
+      });
+
+      // 지금 화면에 없는데 골라져 있는 사람.
+      //
+      // 찾아서 고른 뒤 찾던 말을 지우면 이런 사람이 생긴다. 세지 않고 넘어가면
+      // 관리자는 눈에 보이는 것만 잡힌 줄 알고 단추를 누른다 — <b>보이는 것보다
+      // 많이 지워지는</b> 자리라 반드시 말해야 한다.
+      const away = state.sel.size - on;
+
+      $('#count').innerHTML = (state.sel.size ? `<b>${state.sel.size}명 고름</b>` : '')
+        + (away > 0 ? ` <span class="pill stop">${away}명은 지금 화면에 없음</span>` : '')
+        + (state.sel.size ? ' · ' : '')
+        + `${rows.length}명`
+        + (rows.length !== state.people.length ? ` (전체 ${state.people.length}명)` : '');
+    }
 
     $$('#rows button[data-upn]').forEach(b => b.onclick = async () => {
       const who = state.people.find(x => x.upn === b.dataset.upn);
@@ -829,13 +923,12 @@ function treeLabel(nodes, pick) {
 /**
  * 고른 사람들을 그룹 하나에 넣는다.
  *
- * 나무에서 <b>'1학년'</b> 을 고르고 이것을 누르면 1학년 예순 명이 한 번에 간다.
+ * 대상은 <b>표에서 칸을 친 사람들</b>이다. 반 전체면 머리줄 칸 하나로 잡히고,
+ * 전학 온 아이 하나면 그 줄만 치면 된다.
  * 넣을 팀은 <b>이미 있는 것 중에서 고른다</b> — 새로 만드는 것은 팀 화면의 일이다.
  *
- * <b>한 사람만 넣을 수도 있다</b> — 표의 줄마다 달린 [팀에 넣기] 가 여기로 온다.
- * 전학 온 아이 하나를 반 팀에 넣는 일이 학기 중에 제일 잦은데, 가지째로만 넣을 수
- * 있으면 그 아이를 넣으려고 반 전체를 다시 넣게 된다. 그때는 숫자('1명') 대신
- * <b>그 아이 이름</b>으로 말한다 — 계정 지우기 창과 같은 규칙이다.
+ * 한 사람일 때는 숫자('1명') 대신 <b>그 사람 이름</b>으로 말한다 —
+ * 계정 지우기 창과 같은 규칙이다.
  */
 async function openAssign(people, where) {
   const targets = people.filter(r => r.licensed);
@@ -847,7 +940,7 @@ async function openAssign(people, where) {
   const one = people.length === 1 ? people[0] : null;
 
   veil(`
-    <h3>${one ? '팀에 넣기' : '그룹에 넣기'}</h3>
+    <h3>${one ? '팀에 넣기' : '팀(그룹)에 넣기'}</h3>
     <p><b>${esc(where || '고른 사람')}</b>${one ? '' : ` — ${targets.length}명`}</p>
     ${one ? `<p class="sub" style="margin-top:-10px">${esc(one.upn)}</p>` : ''}
 

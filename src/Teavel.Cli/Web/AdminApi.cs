@@ -178,7 +178,7 @@ public sealed class AdminApi
             "/api/people/rename" => await RenamePersonAsync(ask, ct).ConfigureAwait(false),
             "/api/people/block" => Ok(StartBlock(ask, ct)),
             "/api/people/delete" => Ok(StartRemovePeople(ask, ct)),
-            "/api/people/read" => Ok(StartReadPeople(ct)),
+            "/api/people/read" => Ok(StartReadPeople(ask, ct)),
             "/api/roster" => Ok(TakeRoster(ask)),
             "/api/tree/drop" => Ok(DropDeclared(ask)),
             "/api/tree/reset" => Ok(ResetDeclared()),
@@ -1435,9 +1435,31 @@ public sealed class AdminApi
     /// <b>로그인은 더 필요하지 않다.</b> 사람 목록은 Exchange 에서 오고, 그것은 화면이
     /// 뜰 때 이미 붙어 있다. 사람이 많으면 오래 걸려서 시작할 때 자동으로 하지 않을 뿐이다.
     /// </remarks>
-    private object StartReadPeople(CancellationToken ct)
-        => Started(_jobs.Start("사람 목록 읽기", async (job, jct) =>
+    /// <summary>
+    /// 사람 목록을 읽는다. <c>withTeams</c> 면 <b>읽기 전에</b> 팀에 붙는다.
+    /// </summary>
+    /// <remarks>
+    /// 라이선스는 Exchange 에 없고 Teams 에만 있다(<c>AssignedPlan</c>). 명부는 Exchange 로
+    /// 읽으므로, 읽는 그 순간 팀에 안 붙어 있으면 라이선스 칸이 통째로 빈다.
+    ///
+    /// <para>
+    /// 그렇다고 읽을 때마다 팀 로그인을 시킬 수는 없다 — 명부 한 번 보려고 로그인을 두 번
+    /// 하게 된다. 그래서 <b>기본은 안 붙이고</b>, 라이선스가 필요할 때만 관리자가 고르게 한다.
+    /// 화면이 그 자리에서 단추를 준다.
+    /// </para>
+    /// </remarks>
+    private object StartReadPeople(HttpAsk ask, CancellationToken ct)
+    {
+        var withTeams = Body(ask).TryGetProperty("withTeams", out var w) && w.ValueKind == JsonValueKind.True;
+
+        return Started(_jobs.Start(withTeams ? "팀에 붙고 사람 목록 읽기" : "사람 목록 읽기", async (job, jct) =>
         {
+            if (withTeams && !await EnsureTeamsAsync(job, jct).ConfigureAwait(false))
+            {
+                // 붙지 못해도 명부는 읽어 둔다. 라이선스만 비고 나머지는 쓸 만하다.
+                job.Warn("팀에 붙지 못했습니다. 라이선스 칸은 비워 둔 채로 읽습니다.");
+            }
+
             job.Info("학교 사람 목록을 읽습니다. 사람이 많으면 몇 분 걸립니다.");
             await ReadPeopleAsync(jct).ConfigureAwait(false);
 
@@ -1449,8 +1471,16 @@ public sealed class AdminApi
             }
 
             job.Ok($"{_people.Count}명을 읽었습니다.");
+
+            // 붙였는데도 라이선스가 안 채워졌으면 그 사실을 말한다. 아무 말 없이 끝나면
+            // 관리자는 단추가 안 먹은 줄 알고 다시 누른다.
+            if (withTeams && _people.Count > 0
+                && _people.All(p => p.AccountType.Length == 0 && p.LicenseBundle.Length == 0))
+                job.Warn("라이선스를 여전히 못 읽었습니다. 팀 연결이 끊겼거나 이 계정으로는 못 보는 것일 수 있습니다.");
+
             job.Finish($"{_people.Count}명");
         }, ct));
+    }
 
     /// <summary>
     /// 계정을 막거나 푼다.
