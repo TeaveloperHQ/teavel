@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Teavel.M365;
 using Teavel.Roster;
+using Teavel.Tools;
 
 namespace Teavel.Cli.Web;
 
@@ -187,7 +188,7 @@ public sealed class AdminApi
             "/api/password/reset" => Ok(StartReset(ask, ct)),
             "/api/password/result" => Ok(ResetResult(ask.Q("id"))),
             "/api/advanced" => Ok(Advanced()),
-            "/api/advanced/creation/read" => Ok(StartCreationRead(ct)),
+            "/api/advanced/creation/read" => Ok(StartCreationRead(ask, ct)),
             "/api/advanced/creation/apply" => Ok(StartCreationApply(ask, ct)),
             "/api/advanced/groups/delete" => Ok(StartDirectoryGroupDelete(ask, ct)),
             "/api/advanced/chat/read" => Ok(StartChatRead(ct)),
@@ -351,6 +352,57 @@ public sealed class AdminApi
         }).ToList();
     }
 
+    /// <summary>
+    /// 라이선스와 그 사람이 서로 엇갈려 보이는가. 빈 칸이면 엇갈리지 않는다.
+    /// </summary>
+    /// <remarks>
+    /// 학교에서 실제로 생기는 일이다 — <b>선생님인데 학생 라이선스를 받아 둔</b> 경우.
+    /// 그러면 이 화면이 그분을 학생 갈래에 넣고 반 팀에 넣을 때도 학생처럼 다룬다.
+    /// 갈래를 라이선스 묶음으로 짐작하기 때문이다.
+    ///
+    /// <para>
+    /// 두 가지 신호를 쓴다. <b>명단에 있으면 학생이 맞다</b> — 가장 확실하다. 명단이
+    /// 없거나 그 사람이 명단에 없으면 표시 이름 앞의 학번을 본다. 둘 중 하나라도
+    /// '학생' 이라고 하면 학생으로 본다 — 명단이 한 학년만 올라와 있을 수도 있어서,
+    /// 둘을 <b>또는</b> 으로 묶어야 애먼 학생을 '확인하세요' 로 세우지 않는다.
+    /// </para>
+    /// <para>
+    /// <b>단정하지 않는다.</b> Teavel 은 라이선스를 바꾸지 못하고 바꿀 생각도 없다 —
+    /// 관리 센터에서 할 일이다. 여기서는 '한 번 보세요' 까지만 한다.
+    /// </para>
+    /// <para>
+    /// 표의 딱지와 왼쪽 메뉴의 숫자가 <b>이 하나를 같이 본다.</b> 두 곳에서 따로 세면
+    /// '3' 이라고 적힌 곳을 눌렀는데 표에는 둘만 나오는 일이 생긴다.
+    /// </para>
+    /// </remarks>
+    private static string LicenseDoubt(TenantUser p, string? faculty, string? students, bool inRoster)
+    {
+        var unknown = p.AccountType.Length == 0 && p.LicenseBundle.Length == 0;
+
+        var licensed = unknown
+            || (!p.AccountType.Equals("IneligibleUser", StringComparison.OrdinalIgnoreCase)
+                && p.LicenseBundle.Length > 0);
+
+        if (!licensed || unknown || UserDirectory.IsOutsider(p)) return "";
+
+        // 이름이 비어 있으면 <b>판단할 근거가 없다.</b> 학번이 없으니 규칙은 '학생으로
+        // 보이지 않는다' 로 떨어지는데, 그건 라이선스가 틀렸다는 뜻이 아니라 이름이
+        // 없다는 뜻이다. 그 계정의 할 일은 '이름 붙이기' 이고 따로 세고 있다.
+        if (p.DisplayName.Trim().Length == 0 && !inRoster) return "";
+
+        var looksStudent = inRoster || StudentName.Match(p.DisplayName.Trim()).Success;
+
+        if (students is { Length: > 0 }
+            && string.Equals(p.LicenseBundle, students, StringComparison.Ordinal) && !looksStudent)
+            return "학생 라이선스인데 학생으로 보이지 않습니다";
+
+        if (faculty is { Length: > 0 }
+            && string.Equals(p.LicenseBundle, faculty, StringComparison.Ordinal) && looksStudent)
+            return "교직원 라이선스인데 학생으로 보입니다";
+
+        return "";
+    }
+
     private object Overview()
     {
         var triaged = Sorted();
@@ -361,6 +413,21 @@ public sealed class AdminApi
                                     && p.DisplayName.Trim().Length == 0);
 
         var make = plan.Where(p => p.Action == PlanAction.Create).ToList();
+
+        // 왼쪽 메뉴의 구성원 숫자에 들어갈 것. 표의 딱지와 같은 규칙을 쓴다.
+        var facultyBundle = UserDirectory.GuessFaculty(clusters)?.Bundle;
+        var studentBundle = clusters
+            .Where(c => !c.Unlicensed)
+            .Where(c => !string.Equals(c.Bundle, facultyBundle, StringComparison.Ordinal))
+            .OrderByDescending(c => c.Count)
+            .FirstOrDefault()?.Bundle;
+
+        var onRoster = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (_roster is not null)
+            foreach (var r in _roster.Rows.Where(r => r.Ok && r.Upn.Length > 0)) onRoster.Add(r.Upn);
+
+        var doubts = _people.Count(p =>
+            LicenseDoubt(p, facultyBundle, studentBundle, onRoster.Contains(p.Upn)).Length > 0);
 
         return new
         {
@@ -384,6 +451,7 @@ public sealed class AdminApi
             conflicts = plan.Count(p => p.Action == PlanAction.Conflict),
             security = make.Count(p => p.Declared.Kind == GroupKind.Security),
             nameless = split,
+            licenseDoubt = doubts,
             licenses = clusters.Select(c => new
             {
                 count = c.Count,
@@ -531,6 +599,8 @@ public sealed class AdminApi
                     : students is { Length: > 0 } && string.Equals(p.LicenseBundle, students, StringComparison.Ordinal) ? "학생"
                     : "그 밖";
 
+                var doubt = LicenseDoubt(p, faculty, students, byRoster.ContainsKey(p.Upn));
+
                 var grade = "";
                 var classNo = "";
 
@@ -553,6 +623,7 @@ public sealed class AdminApi
                             : role is "교사" or "학생" ? role
                             : role == "라이선스 없음" ? "없음" : "그 밖",
                     licenseCount = size.TryGetValue(p.LicenseBundle, out var n) ? n : 0,
+                    doubt,
                     created = p.Created,
                     blocked = p.Blocked,
                     groups = mine.TryGetValue(p.Upn, out var gs) ? gs : new List<string>(),
@@ -1408,23 +1479,26 @@ public sealed class AdminApi
 
         return Started(_jobs.Start($"담임 {picks.Count}명 지정", async (job, jct) =>
         {
-            var done = 0;
-            foreach (var p in picks)
-            {
-                var who = _people.FirstOrDefault(x => x.Upn.Equals(p.Upn, StringComparison.OrdinalIgnoreCase));
-
-                var res = await _host.CallAsync("Add-TeavelTeamMember", new Dictionary<string, object?>
+            var (done, failed) = await EachAsync(picks,
+                p => _host.CallAsync("Add-TeavelTeamMember", new Dictionary<string, object?>
                 {
                     ["GroupId"] = p.GroupId,
                     ["Users"] = new[] { p.Upn },
                     ["Role"] = "Owner",
-                }, timeout: TimeSpan.FromMinutes(2), ct: jct).ConfigureAwait(false);
+                }, timeout: TimeSpan.FromMinutes(2), ct: jct),
 
-                if (res.Ok) { job.Ok($"{p.ClassKey} 담임 — {who?.DisplayName ?? p.Upn} ({p.Upn})"); done++; _members.Remove(p.GroupId); }
-                else { job.Error($"{p.ClassKey} — {res.Message}"); job.Details(res.Details); }
-            }
+                onOk: (p, _) =>
+                {
+                    var who = _people.FirstOrDefault(x => x.Upn.Equals(p.Upn, StringComparison.OrdinalIgnoreCase));
+                    job.Ok($"{p.ClassKey} 담임 — {who?.DisplayName ?? p.Upn} ({p.Upn})");
+                    _members.Remove(p.GroupId);
+                },
+                onFail: (p, res) => { job.Error($"{p.ClassKey} — {res.Message}"); job.Details(res.Details); },
+                ct: jct).ConfigureAwait(false);
 
-            job.Finish($"담임 {done}명을 지정했습니다.");
+            job.Finish(failed == 0
+                ? $"담임 {done}명을 지정했습니다."
+                : $"담임 {done}명을 지정하고 {failed}명은 못 했습니다.");
         }, ct));
     }
 
@@ -1507,24 +1581,18 @@ public sealed class AdminApi
 
         return Started(_jobs.Start(label.Length > 0 ? label : $"{what} {upns.Count}명", async (job, jct) =>
         {
-            var done = 0;
-            var failed = 0;
+            string Who(string upn) => byUpn.TryGetValue(upn, out var n) && n.Length > 0 ? n : upn;
 
-            foreach (var upn in upns)
-            {
-                jct.ThrowIfCancellationRequested();
-
-                var res = await _host.CallAsync("Set-TeavelAccountBlocked", new Dictionary<string, object?>
+            var (done, failed) = await EachAsync(upns,
+                upn => _host.CallAsync("Set-TeavelAccountBlocked", new Dictionary<string, object?>
                 {
                     ["Identity"] = upn,
                     ["Blocked"] = blocked,
-                }, timeout: TimeSpan.FromMinutes(2), ct: jct).ConfigureAwait(false);
+                }, timeout: TimeSpan.FromMinutes(2), ct: jct),
 
-                var name = byUpn.TryGetValue(upn, out var n) && n.Length > 0 ? n : upn;
-
-                if (res.Ok) { job.Ok($"{name} — {what}했습니다."); done++; }
-                else { job.Warn($"{name} — {res.Message}"); failed++; }
-            }
+                onOk: (upn, _) => job.Ok($"{Who(upn)} — {what}했습니다."),
+                onFail: (upn, res) => job.Warn($"{Who(upn)} — {res.Message}"),
+                ct: jct).ConfigureAwait(false);
 
             // 화면의 차단 칸이 곧바로 맞아야 한다. 사람 목록을 다시 읽는다.
             await ReadPeopleAsync(jct).ConfigureAwait(false);
@@ -1587,22 +1655,16 @@ public sealed class AdminApi
                 return;
             }
 
-            var done = 0;
-            var failed = 0;
+            string Who(string upn) => byUpn.TryGetValue(upn, out var n) && n.Length > 0 ? n : upn;
 
-            foreach (var upn in upns)
-            {
-                jct.ThrowIfCancellationRequested();
-
-                var res = await (await GraphAsync(jct).ConfigureAwait(false)).CallAsync("Remove-TeavelAccount",
+            var (done, failed) = await EachAsync(upns,
+                async upn => await (await GraphAsync(jct).ConfigureAwait(false)).CallAsync("Remove-TeavelAccount",
                     new Dictionary<string, object?> { ["Identity"] = upn },
-                    timeout: TimeSpan.FromMinutes(2), ct: jct).ConfigureAwait(false);
+                    timeout: TimeSpan.FromMinutes(2), ct: jct).ConfigureAwait(false),
 
-                var name = byUpn.TryGetValue(upn, out var n) && n.Length > 0 ? n : upn;
-
-                if (res.Ok) { job.Ok($"{name} — 지웠습니다."); _deleted.Add(upn); done++; }
-                else { job.Warn($"{name} — {res.Message}"); failed++; }
-            }
+                onOk: (upn, _) => { job.Ok($"{Who(upn)} — 지웠습니다."); _deleted.Add(upn); },
+                onFail: (upn, res) => job.Warn($"{Who(upn)} — {res.Message}"),
+                ct: jct).ConfigureAwait(false);
 
             // 사람 목록이 곧바로 맞아야 한다. 지운 사람이 화면에 남아 있으면
             // 관리자는 안 지워진 줄 알고 한 번 더 누른다.
@@ -1776,8 +1838,19 @@ public sealed class AdminApi
     // 그래서 다른 낱장에 없는 규칙을 하나 더 둔다 — <b>먼저 읽지 않으면 걸 수 없다.</b>
     // 되돌릴 자리를 모르는 채로 거는 것은 되돌릴 수 없는 것과 같기 때문이다.
 
-    /// <summary>팀 만들기 제한에 필요한 권한. 비밀번호·삭제와 또 다른 것이라 따로 센다.</summary>
+    /// <summary>팀 만들기 제한과 그룹 목록에 필요한 권한. 비밀번호·삭제와 또 다른 것이라 따로 센다.</summary>
     private const string DirectoryScope = "Directory.ReadWrite.All";
+
+    /// <summary>
+    /// 그룹을 <b>지울 때</b> 따로 받는 권한.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="DirectoryScope"/> 로는 안 된다. 마이크로소프트가 그렇게 정해 두었다 —
+    /// 그 권한은 디렉터리를 읽고 쓰게 해 주지만 <b>사용자나 그룹을 지우는 것은 빼 놓았다.</b>
+    /// 실기에서 보안 그룹 52개가 전부 <c>Forbidden</c> 으로 막혔고, 읽기만 되던 것이
+    /// 그 증거였다(2026-09-18).
+    /// </remarks>
+    private const string GroupScope = "Group.ReadWrite.All";
 
     private readonly Dictionary<string, string> _creation = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _chat = new(StringComparer.OrdinalIgnoreCase);
@@ -1821,7 +1894,7 @@ public sealed class AdminApi
                 groups = _creationGroups
                     .OrderBy(x => x.Kind == "security" ? 0 : x.Kind == "m365" ? 1 : 2)
                     .ThenBy(x => x.Name, StringComparer.CurrentCulture)
-                    .Select(x => new { id = x.Id, name = x.Name, kind = x.Kind, made = x.Made, members = x.Members }),
+                    .Select(x => new { id = x.Id, name = x.Name, kind = x.Kind, made = x.Made, members = x.Members, who = x.Who }),
             },
             chat = new
             {
@@ -1871,8 +1944,22 @@ public sealed class AdminApi
 
     // ── 학생이 팀을 못 만들게 ──
 
-    private object StartCreationRead(CancellationToken ct)
-        => Started(_jobs.Start("팀 만들기 제한 — 지금 상태 읽기", async (job, jct) =>
+    /// <remarks>
+    /// 이 한 걸음이 <b>둘을 읽는다</b> — 팀 만들기 제한과 학교의 그룹 목록. 둘 다 같은
+    /// 권한으로 같은 자리에서 읽히므로 나누면 로그인만 두 번이 된다.
+    ///
+    /// <para>
+    /// 그래서 <b>어디서 불렀는지를 받아 이름을 고른다.</b> 보안 그룹을 읽으려고 눌렀는데
+    /// 진행 칸에 '팀 만들기 제한' 이라고 뜨면, 관리자는 자기가 엉뚱한 것을 눌렀거나
+    /// 뭔가 걸리는 줄 안다(2026-09-18에 실제로 그렇게 보였다).
+    /// </para>
+    /// </remarks>
+    private object StartCreationRead(HttpAsk ask, CancellationToken ct)
+        => Started(_jobs.Start(
+            string.Equals(Str(Body(ask), "for"), "groups", StringComparison.Ordinal)
+                ? "학교 그룹 목록 읽기"
+                : "팀 만들기 제한 — 지금 상태 읽기",
+            async (job, jct) =>
         {
             if (!await EnsureGraphAsync(job, DirectoryScope, jct).ConfigureAwait(false))
             { job.Finish("연결하지 못했습니다."); return; }
@@ -1911,7 +1998,8 @@ public sealed class AdminApi
                     _creationGroups.Add(new DirectoryGroup(
                         f[1].Trim(), f[2].Trim(), f[3].Trim(),
                         f.Length > 4 ? f[4].Trim() : "",
-                        f.Length > 5 ? f[5].Trim() : ""));
+                        f.Length > 5 ? f[5].Trim() : "",
+                        f.Length > 6 ? f[6].Trim() : ""));
                 }
 
                 job.Ok(list.Message);
@@ -1928,7 +2016,8 @@ public sealed class AdminApi
     /// <c>Members</c> 가 빈 칸이면 <b>0명이 아니라 모른다는 뜻</b>이다. 세지 못한 것을
     /// 0명으로 보여 주면 멀쩡한 그룹이 '비었으니 지워도 되겠네' 로 보인다.
     /// </remarks>
-    private readonly record struct DirectoryGroup(string Id, string Name, string Kind, string Made, string Members);
+    /// <param name="Who">앞의 몇 사람 이름. 수만 보고는 지울지 말지 정하기 어렵다.</param>
+    private readonly record struct DirectoryGroup(string Id, string Name, string Kind, string Made, string Members, string Who);
 
     private readonly List<DirectoryGroup> _creationGroups = new();
 
@@ -1995,36 +2084,56 @@ public sealed class AdminApi
             return new { ok = false, message = "먼저 그룹 목록을 읽어 주세요." };
 
         var body = Body(ask);
-        var id = Str(body, "id");
+        var ids = Arr(body, "ids");
         var typed = Str(body, "typed").Trim();
 
-        var found = _creationGroups.FindIndex(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
-        if (found < 0) return new { ok = false, message = "그 그룹을 찾지 못했습니다. 목록을 다시 읽어 주세요." };
+        if (ids.Count == 0) return new { ok = false, message = "무엇을 지울지 받지 못했습니다." };
 
-        var g = _creationGroups[found];
-
-        if (!string.Equals(typed, g.Name.Trim(), StringComparison.Ordinal))
-            return new { ok = false, message = "적으신 이름이 다릅니다. 지우지 않았습니다." };
-
-        return Started(_jobs.Start($"'{g.Name}' 지우기", async (job, jct) =>
+        var targets = new List<DirectoryGroup>();
+        foreach (var id in ids)
         {
-            if (!await EnsureGraphAsync(job, DirectoryScope, jct).ConfigureAwait(false))
+            var i = _creationGroups.FindIndex(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (i >= 0) targets.Add(_creationGroups[i]);
+        }
+
+        if (targets.Count == 0)
+            return new { ok = false, message = "그 그룹들을 찾지 못했습니다. 목록을 다시 읽어 주세요." };
+
+        // 여럿이면 몇 개인지, 하나면 그 이름을 적게 한다 — 계정 지우기와 같은 문이다.
+        // 하나일 때 '1' 을 적게 하면 사실상 문이 없는 것과 같다.
+        var wanted = targets.Count == 1 && targets[0].Name.Trim().Length > 0
+            ? targets[0].Name.Trim()
+            : targets.Count.ToString(CultureInfo.InvariantCulture);
+
+        if (!string.Equals(typed, wanted, StringComparison.Ordinal))
+            return new { ok = false, message = $"적으신 것이 다릅니다. 지우지 않았습니다 — '{wanted}' 을(를) 적어 주세요." };
+
+        return Started(_jobs.Start(
+            targets.Count == 1 ? $"'{targets[0].Name}' 지우기" : $"보안 그룹 {targets.Count}개 지우기",
+            async (job, jct) =>
+        {
+            // 지우는 데는 권한이 하나 더 필요하다 — 읽을 때 받은 것으로는 못 지운다.
+            if (!await EnsureGraphAsync(job, GroupScope, jct).ConfigureAwait(false))
             { job.Finish("연결하지 못했습니다."); return; }
 
             var graph = await GraphAsync(jct).ConfigureAwait(false);
-            var res = await graph.CallAsync("Remove-TeavelDirectoryGroup",
-                new Dictionary<string, object?> { ["GroupId"] = g.Id },
-                timeout: TimeSpan.FromMinutes(3), ct: jct).ConfigureAwait(false);
 
-            if (!res.Ok) { job.Error(res.Message); job.Details(res.Details); job.Finish("지우지 못했습니다."); return; }
+            var (done, failed) = await EachAsync(targets,
+                g => graph.CallAsync("Remove-TeavelDirectoryGroup",
+                    new Dictionary<string, object?> { ["GroupId"] = g.Id },
+                    timeout: TimeSpan.FromMinutes(3), ct: jct),
 
-            job.Ok(res.Message);
-            job.Details(res.Details);
+                onOk: (g, res) =>
+                {
+                    job.Ok(res.Message);
 
-            // 목록에서도 뺀다. 안 빼면 방금 지운 것이 그대로 남아 다시 누르게 된다.
-            _creationGroups.RemoveAll(x => string.Equals(x.Id, g.Id, StringComparison.OrdinalIgnoreCase));
+                    // 목록에서도 뺀다. 안 빼면 방금 지운 것이 그대로 남아 다시 누르게 된다.
+                    _creationGroups.RemoveAll(x => string.Equals(x.Id, g.Id, StringComparison.OrdinalIgnoreCase));
+                },
+                onFail: (g, res) => job.Warn($"{g.Name} — {res.Message}"),
+                ct: jct).ConfigureAwait(false);
 
-            job.Finish("지웠습니다.");
+            job.Finish(failed == 0 ? $"{done}개를 지웠습니다." : $"{done}개를 지우고 {failed}개는 못 지웠습니다.");
         }, ct));
     }
 
@@ -2103,24 +2212,18 @@ public sealed class AdminApi
 
             job.Info($"② 교사 {teachers.Count}명에게 그 정책을 줍니다.");
 
-            var done = 0;
-            var failed = 0;
+            string Who(string upn) => byUpn.TryGetValue(upn, out var n) && n.Length > 0 ? n : upn;
 
-            foreach (var upn in teachers)
-            {
-                jct.ThrowIfCancellationRequested();
-
-                var res = await _host.CallAsync("Grant-TeavelChatFaculty", new Dictionary<string, object?>
+            var (done, failed) = await EachAsync(teachers,
+                upn => _host.CallAsync("Grant-TeavelChatFaculty", new Dictionary<string, object?>
                 {
                     ["Identity"] = upn,
                     ["Calls"] = blockCalls,
-                }, timeout: TimeSpan.FromMinutes(3), ct: jct).ConfigureAwait(false);
+                }, timeout: TimeSpan.FromMinutes(3), ct: jct),
 
-                var name = byUpn.TryGetValue(upn, out var n) && n.Length > 0 ? n : upn;
-
-                if (res.Ok) { job.Ok($"{name} — 교사로 풀었습니다."); done++; }
-                else { job.Warn($"{name} — {res.Message}"); failed++; }
-            }
+                onOk: (upn, _) => job.Ok($"{Who(upn)} — 교사로 풀었습니다."),
+                onFail: (upn, res) => job.Warn($"{Who(upn)} — {res.Message}"),
+                ct: jct).ConfigureAwait(false);
 
             if (done == 0)
             {
@@ -2182,6 +2285,47 @@ public sealed class AdminApi
     }
 
     // ───────────────────────────── 잔손 ─────────────────────────────
+
+    /// <summary>
+    /// 고른 것들을 <b>한 건씩</b> 돌며 부른다. 되면 세고, 안 되면 까닭을 적는다.
+    /// </summary>
+    /// <remarks>
+    /// 다섯 자리가 같은 모양이었다 — 돌고, 세고, 끝에 몇 건을 했는지 맺는다.
+    /// <b>하나가 막혀도 나머지는 마저 한다</b>는 규칙도 같다. 반 서른 명 중 하나가
+    /// 막혔다고 스물아홉을 못 하면 안 되기 때문이다.
+    ///
+    /// <para>
+    /// 묶어 두는 값이 여기 있다. <b>중단 확인을 한 자리에서 보장한다</b> —
+    /// 베껴 쓰던 때 담임 지정 고리에만 그것이 빠져 있었고, 그 일은 도중에 멈출 수
+    /// 없었다(2026-09-18에 찾았다). 앞으로 새로 만드는 고리도 저절로 멈출 수 있다.
+    /// </para>
+    /// <para>
+    /// 무엇을 부를지와 무엇을 적을지는 자리마다 다르므로 그대로 넘겨받는다.
+    /// 거기까지 하나로 묶으면 오히려 읽기 어려워진다.
+    /// </para>
+    /// </remarks>
+    private static async Task<(int Done, int Failed)> EachAsync<T>(
+        IReadOnlyList<T> items,
+        Func<T, Task<ToolRunResult>> call,
+        Action<T, ToolRunResult> onOk,
+        Action<T, ToolRunResult> onFail,
+        CancellationToken ct)
+    {
+        var done = 0;
+        var failed = 0;
+
+        foreach (var item in items)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var res = await call(item).ConfigureAwait(false);
+
+            if (res.Ok) { onOk(item, res); done++; }
+            else { onFail(item, res); failed++; }
+        }
+
+        return (done, failed);
+    }
 
     private static object Started(Job job) => new { ok = true, jobId = job.Id, title = job.Title };
 

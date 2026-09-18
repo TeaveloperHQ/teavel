@@ -153,13 +153,25 @@ a.nav {
   border-left: 2px solid transparent;
   color: var(--ink); text-decoration: none; font-size: 14px;
 }
+/*
+  낱장 옆의 숫자는 <b>그 낱장에 무엇이 몇 개 있는지</b>다 — 사람 수, 팀 수, 그룹 수.
+
+  예전에는 '손볼 것' 의 수를 빨간 뱃지로 달았다. 그런데 숫자만 보고 그것이 개수가
+  아니라 할 일이라는 것을 알아볼 방법이 없었다 — 팀 옆의 19를 '팀 19개' 로 읽으셨다
+  (2026-09-18). 빨간색은 그 오해를 더 키운다. 개수에 빨간 옷을 입히면 '문제 230건' 이
+  된다. 그래서 숫자는 개수로 돌리고, 색은 <b>조용한 회색</b>으로 둔다.
+
+  할 일은 '한눈에' 의 목록과 각 낱장의 안내 칸이 맡는다. 거기서는 문장으로 말하므로
+  숫자 하나보다 훨씬 분명하다.
+*/
 a.nav em {
   font-style: normal; margin-left: auto;
-  font-size: 12px; font-weight: 600;
-  color: #fff; background: var(--danger);
-  border-radius: 9px; padding: 0 7px; min-width: 20px; text-align: center;
+  font-size: 12px; font-weight: 400;
+  color: var(--ink-2); background: none;
+  padding: 0; min-width: 0; text-align: right;
 }
 a.nav em:empty { display: none; }
+a.nav.on em { color: var(--ink); }
 a.nav:hover { background: var(--hover); }
 a.nav.on { background: var(--hover); border-left-color: var(--brand); font-weight: 600; }
 
@@ -294,6 +306,9 @@ td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--line);
 tbody tr:hover td { background: var(--hover); }
 tr.dim td { color: var(--ink-2); }
 td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* 수를 담는 칸은 이름도 같은 쪽으로 붙는다. 머리글만 왼쪽에 있으면 어느 칸의 이름인지 어긋나 보인다. */
+th.num { text-align: right; }
 td.tight { white-space: nowrap; }
 .name { font-weight: 600; }
 .sub { color: var(--ink-2); font-size: 12px; }

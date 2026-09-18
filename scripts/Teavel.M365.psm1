@@ -1638,13 +1638,31 @@ function Connect-TeavelGraph {
     # 다르면 관리자는 '내가 뭘 잘못 눌렀나' 하고 [취소] 를 누른다.
     $wide = $Scopes -contains 'User.ReadWrite.All'
     $dir  = $Scopes -contains 'Directory.ReadWrite.All'
+    $grp  = $Scopes -contains 'Group.ReadWrite.All'
 
-    if ($dir) {
-        $head  = '팀 만들기를 제한하려면 권한을 한 번 허용해야 합니다'
+    if ($grp) {
+        # 디렉터리 읽기/쓰기로는 <b>못 지운다</b> — 마이크로소프트가 그 권한에서 삭제를
+        # 빼 두었다. 그래서 지우기는 이 허용을 따로 받는다. 관리자에게는 '아까 허용했는데
+        # 또?' 로 보이므로, 왜 한 번 더인지를 먼저 적는다.
+        $head  = '그룹을 지우려면 허용이 한 번 더 필요합니다'
+        $shown = '그룹 읽기/쓰기 (Group.ReadWrite.All)'
+        $note  = @(
+            '  아까 허용하신 것으로는 그룹을 <읽을> 수만 있고 지우지는 못합니다.',
+            '  마이크로소프트가 그렇게 나눠 두었습니다 — 지우는 것은 따로 허용받게 되어 있습니다.',
+            '  보안 그룹은 지우면 되살릴 수 없습니다. 무엇을 지울지는 앞 화면에서 이미 고르셨습니다.'
+        )
+    }
+    elseif ($dir) {
+        # 이 권한은 두 곳에서 쓴다 — 팀 만들기 제한과 학교 그룹 목록(보안 그룹 포함).
+        # 어느 쪽으로 왔든 맞는 말이어야 한다. 한쪽만 적어 두면 다른 쪽에서 온 관리자가
+        # '내가 엉뚱한 것을 눌렀나' 하고 [취소] 를 누른다.
+        $head  = '학교의 그룹을 보려면 권한을 한 번 허용해야 합니다'
         $shown = '디렉터리 읽기/쓰기 (Directory.ReadWrite.All)'
         $note  = @(
-            '  이 허용은 학교 설정을 바꾸는 것이라 앞의 것들보다 넓습니다.',
-            '  teavel 은 이 권한으로 그룹 만들기 설정 한 가지만 읽고 씁니다.',
+            '  이 허용은 학교 설정을 다루는 것이라 앞의 것들보다 넓습니다.',
+            '  teavel 은 이 권한으로 두 가지만 합니다 —',
+            '    · 학교의 그룹 목록을 읽습니다(보안 그룹은 메일 쪽에서 안 보입니다)',
+            '    · 팀을 누가 만들 수 있는지 설정을 읽고 씁니다',
             '  건 제한은 같은 자리에서 언제든 푸실 수 있습니다.'
         )
     }
@@ -1812,6 +1830,41 @@ function Set-TeavelAccountBlocked {
     만드는 일은 이 제한을 걸어도 그대로 된다.
 #>
 
+<#
+    Graph 가 준 <b>진짜 까닭</b>을 꺼낸다.
+
+    그냥 $_.Exception.Message 를 쓰면 이렇게만 나온다:
+
+        Response status code does not indicate success: Forbidden (Forbidden).
+
+    이건 .NET 이 상태 코드를 읽고 지어낸 말이라 <b>아무것도 알려 주지 않는다.</b>
+    권한이 모자란 것인지, 온프레미스에서 동기화된 그룹이라 클라우드에서 못 지우는
+    것인지, 메일 그룹이라 Exchange 가 맡는 것인지가 전부 같은 한 줄로 보인다.
+    까닭이 다르면 관리자가 할 일도 다른데 말이다.
+
+    진짜 까닭은 응답 본문에 JSON 으로 들어 있다 — code 와 message.
+#>
+function Get-TeavelGraphError {
+    param($ErrorRecord)
+
+    try {
+        $body = [string]$ErrorRecord.ErrorDetails.Message
+        if ($body) {
+            $j = $body | ConvertFrom-Json
+            if ($j.PSObject.Properties['error'] -and $j.error) {
+                $code = [string]$j.error.code
+                $text = [string]$j.error.message
+                if ($code -and $text) { return "$text ($code)" }
+                if ($text) { return $text }
+                if ($code) { return $code }
+            }
+        }
+    }
+    catch { }
+
+    return [string]$ErrorRecord.Exception.Message
+}
+
 # Group.Unified 설정 한 벌. 테넌트에 아직 없을 수 있고, 없다는 것 자체가
 # '아무 제한도 없다' 는 뜻이다.
 function Get-TeavelUnifiedGroupSetting {
@@ -1885,22 +1938,36 @@ function Get-TeavelDirectoryGroup {
     # 비워 둔다 — 화면이 '모름' 이라고 말한다. 0명이라고 단정하지 않는다.
     foreach ($row in $rows) {
         $count = ''
+        $who = ''
 
         if ($WithCounts) {
             try {
+                # 이름도 같이 받는다. 수만 있으면 '3명' 이 누구인지 확인하려고 관리 센터를
+                # 따로 열어야 한다 — 지울지 말지는 대개 <b>누가 들어 있나</b>로 갈린다.
                 $m = Invoke-MgGraphRequest -Method GET -OutputType PSObject -ErrorAction Stop `
-                    -Uri ('https://graph.microsoft.com/v1.0/groups/' + $row.Id + '/members?$select=id&$top=999')
-                $count = [string]@($m.value).Count
+                    -Uri ('https://graph.microsoft.com/v1.0/groups/' + $row.Id + '/members?$select=id,displayName&$top=999')
+
+                $all = @($m.value)
+                $count = [string]$all.Count
+
+                # 앞의 다섯만 실어 보낸다. 화면이 그만큼만 보여 주므로 더 보내 봐야 쓰이지
+                # 않고, 수백 명짜리 그룹에서 줄이 통째로 길어진다.
+                $names = @($all | Select-Object -First 5 | ForEach-Object {
+                    ([string]$_.displayName) -replace "[`t`r`n]", ' '
+                } | Where-Object { $_ })
+
+                $who = ($names -join ' · ')
             }
             catch { }
         }
 
         $row | Add-Member -NotePropertyName Members -NotePropertyValue $count
+        $row | Add-Member -NotePropertyName Who -NotePropertyValue $who
     }
 
     $d = New-Object System.Collections.Generic.List[string]
     foreach ($row in $rows) {
-        $d.Add("GROUP`t$($row.Id)`t$($row.Name)`t$($row.Kind)`t$($row.Made)`t$($row.Members)")
+        $d.Add("GROUP`t$($row.Id)`t$($row.Name)`t$($row.Kind)`t$($row.Made)`t$($row.Members)`t$($row.Who)")
     }
 
     New-TeavelResult -Message "그룹 $($rows.Count)개를 읽었습니다." -Details $d.ToArray()
@@ -1935,8 +2002,29 @@ function Remove-TeavelDirectoryGroup {
     }
     catch { throw '그 그룹을 찾지 못했습니다. 이미 지워졌을 수 있습니다.' }
 
-    Invoke-MgGraphRequest -Method DELETE -ErrorAction Stop `
-        -Uri ('https://graph.microsoft.com/v1.0/groups/' + $GroupId) | Out-Null
+    try {
+        Invoke-MgGraphRequest -Method DELETE -ErrorAction Stop `
+            -Uri ('https://graph.microsoft.com/v1.0/groups/' + $GroupId) | Out-Null
+    }
+    catch {
+        $why = Get-TeavelGraphError $_
+
+        # 자주 나오는 세 가지는 할 일이 저마다 다르다. 같은 '거부됨' 으로 두면
+        # 관리자는 무엇을 해야 하는지 모른 채 다시 눌러 볼 뿐이다.
+        $hint = ''
+        if ($why -match 'Authorization_RequestDenied|Insufficient privileges') {
+            $hint = ' 권한이 모자랍니다 — 그룹을 지우려면 그룹 읽기/쓰기 허용이 따로 필요합니다.'
+        }
+        elseif ($why -match 'on-?premises|synced|dirSync') {
+            $hint = ' 학교 서버에서 동기화된 그룹이라 여기서는 못 지웁니다 — 원래 자리에서 지우셔야 합니다.'
+        }
+        elseif ($why -match 'mail|Exchange') {
+            $hint = ' 메일이 붙은 그룹이라 Exchange 가 맡습니다 — 관리 센터에서 지우셔야 합니다.'
+        }
+
+        # 이름은 부르는 쪽이 앞에 붙인다. 여기서도 붙이면 두 번 나온다.
+        throw ("$why$hint")
+    }
 
     $note = $(if ($kind -eq 'm365') {
         '관리 센터의 [삭제된 그룹] 에 30일 동안 남습니다.'

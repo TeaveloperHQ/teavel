@@ -345,10 +345,25 @@ async function chrome() {
 
     if (hello.school) $('#school').textContent = hello.school;
 
-    const set = (id, n) => { const el = $(id); el.textContent = n ? n : ''; };
-    set('#tag-team', o.toCreateTeams + o.candidateTeams);
-    set('#tag-group', o.toCreateGroups + o.candidateGroups + o.security);
-    set('#tag-member', o.nameless);
+    /*
+      왼쪽 메뉴의 숫자는 <b>그 낱장에 무엇이 몇 개 있는지</b>다.
+
+      예전에는 '손볼 것' 의 수였다. 그런데 숫자만 보고 그것이 개수가 아니라 할 일이라는
+      것을 알아볼 방법이 없었다 — 팀 옆의 19를 '팀 19개' 로 읽으셨다(2026-09-18).
+      실제로는 '만들 반 팀 17 + 정리 후보 2' 였다.
+
+      할 일은 '한눈에' 의 목록과 각 낱장의 안내 칸이 맡는다. 거기서는 문장으로 말하므로
+      숫자 하나보다 훨씬 분명하다. 숫자는 숫자가 뜻하는 것을 그대로 말하게 둔다.
+    */
+    const set = (id, n, why) => {
+      const el = $(id);
+      el.textContent = n ? n : '';
+      el.title = n ? why : '';
+    };
+
+    set('#tag-member', o.people, `학교 테넌트에 있는 사람 ${o.people}명`);
+    set('#tag-team', o.teams, `이 학교에 있는 팀 ${o.teams}개`);
+    set('#tag-group', o.groups - o.teams, `팀이 아닌 그룹 ${o.groups - o.teams}개`);
 
     const bar = $('#roster-bar');
     bar.classList.toggle('empty', !hello.rosterRows);
@@ -480,6 +495,7 @@ PAGES['한눈에'] = async () => {
   if (o.candidates) todo.push([`정리해 볼 만한 것이 ${o.candidates}개 있습니다.`, '#/그룹', '보러 가기']);
   if (o.security) todo.push([`보안 그룹 ${o.security}개는 Teavel 이 만들지 않습니다. 무엇인지 적어 두었습니다.`, '#/그룹', '읽어 보기']);
   if (o.nameless) todo.push([`표시 이름이 비어 있는 계정이 ${o.nameless}개 있습니다.`, '#/구성원', '이름 붙이기']);
+  if (o.licenseDoubt) todo.push([`라이선스가 그 사람과 안 맞아 보이는 분이 ${o.licenseDoubt}명 있습니다. 선생님인데 학생 라이선스인 경우가 흔합니다.`, '#/구성원', '누구인지 보기']);
 
   $('#page').innerHTML = `
     <h1>한눈에</h1>
@@ -518,6 +534,200 @@ PAGES['한눈에'] = async () => {
 
   $$('button[data-todo]').forEach(b => b.onclick = () => openRoster());
 };
+
+/**
+ * 창에서 <b>무엇이 걸리는지</b> 이름을 늘어놓는다.
+ *
+ * 다섯 자리가 같은 모양이었다 — 알약으로 늘어놓고, 너무 많으면 앞의 얼마만 보이고,
+ * 나머지는 '…그 밖에 N개 더' 로 맺는다. 그 '나머지' 를 손으로 셀 때마다 어긋날
+ * 자리가 생긴다(빼먹거나, 자른 수와 적는 수가 달라지거나).
+ *
+ * <b>자르더라도 수는 언제나 전부를 말한다.</b> 300명 중 앞의 300만 보여 주면서
+ * 머리말이 '300명' 이라고 하면, 관리자는 자기가 고른 것이 그게 전부인 줄 안다.
+ */
+function whoList(items, { name, kind = 'sys', limit = 300, unit = '명' } = {}) {
+  const say = name || (r => r.name || r.upn);
+  const shown = items.slice(0, limit);
+
+  return shown.map(r => `<span class="pill ${kind}" style="margin:1px">${esc(say(r))}</span>`).join(' ')
+    + (items.length > limit
+      ? `<div class="sub" style="margin-top:8px">…그 밖에 ${items.length - limit}${unit} 더</div>`
+      : '');
+}
+
+// ── 칸 이름을 눌러 줄 세우기 ────────────────────────────────────────────
+/*
+  <b>고르기(Picker)와 갈라 둔다.</b> 둘은 같이 쓰이지만 하는 일이 다르다 —
+  하나는 '무엇에 걸리나', 하나는 '어떤 차례로 보이나' 다. 한 덩어리로 묶으면
+  줄만 세우고 싶은 표도 고르기를 달고 다녀야 한다.
+
+  칸마다 견줄 값이 글자만은 아니다. '속해 있는 그룹' 은 글자가 아니라 <b>개수</b>로
+  세워야 뜻이 맞고, 모르는 날짜는 어느 쪽으로 세우든 늘 아래로 가야 한다 —
+  오래된 계정을 찾으려고 세우는 칸인데 빈 값이 맨 위를 차지하면 그 칸이 뜻을 잃는다.
+  그래서 칸마다 규칙을 따로 받는다.
+*/
+class Sorter {
+  /**
+   * @param on    { key, dir } 를 담아 둘 곳 — 다시 그려도 남아야 하므로 밖에서 받는다
+   * @param scope 이 표가 사는 곳
+   * @param by    칸 이름 → 견주는 규칙 (a, b, dir). 없으면 그 값을 글자로 견준다
+   */
+  constructor({ on, scope, by }) {
+    this.on = on;
+    this.scope = scope;
+    this.by = by || {};
+  }
+
+  /** 칸 이름 하나. */
+  head(key, label, cls) {
+    return `<th class="sortable ${cls || ''}" data-sort="${esc(key)}">${label} <span class="arrow"></span></th>`;
+  }
+
+  /** 세운 차례로 돌려준다. 받은 것은 건드리지 않는다. */
+  sort(rows) {
+    const { key, dir } = this.on;
+    const rule = this.by[key];
+
+    const out = rows.slice();
+    out.sort((a, b) => rule
+      ? rule(a, b, dir)
+      : dir * String(a[key] ?? '').localeCompare(String(b[key] ?? ''), 'ko'));
+
+    this.refresh();
+    return out;
+  }
+
+  /** 지금 어느 칸으로 세웠는지 화살표로 보인다. */
+  refresh() {
+    const root = $(this.scope);
+    if (!root) return;
+
+    $$('th.sortable', root).forEach(th => {
+      const a = $('.arrow', th);
+      if (a) a.textContent = th.dataset.sort === this.on.key ? (this.on.dir > 0 ? '▲' : '▼') : '';
+    });
+  }
+
+  /** 칸 이름을 누르면 다시 그린다. 같은 칸을 또 누르면 거꾸로 세운다. */
+  wire(again) {
+    const root = $(this.scope);
+    if (!root) return;
+
+    $$('th.sortable', root).forEach(th => th.onclick = () => {
+      const key = th.dataset.sort;
+      this.on.dir = this.on.key === key ? -this.on.dir : 1;
+      this.on.key = key;
+      again();
+    });
+  }
+}
+
+// ── 표에서 고르기 ───────────────────────────────────────────────────────
+/*
+  줄마다 칸을 치고, 머리줄 칸으로 지금 보이는 것을 한꺼번에 잡는 장치.
+  구성원 표와 보안 그룹 표가 <b>같은 것</b>을 쓴다.
+
+  왜 한 덩어리로 묶는가 — 고른 것과 그것을 비추는 세 곳(머리줄 칸의 모양 · 단추가
+  눌리는지 · 몇 개 골랐는지)이 <b>늘 같이 움직여야</b> 한다. 따로 두면 '3개 고름' 이라고
+  적혀 있는데 단추는 안 눌리는 식으로 어긋나고, 그 어긋남은 지우기 같은 일에서
+  <b>보이는 것과 눌리는 것이 다른</b> 사고가 된다. 묶어 두면 어긋날 자리가 없다.
+
+  고른 것(sel)은 밖에서 받는다. 낱장을 다시 그려도 남아 있어야 하기 때문이다.
+*/
+class Picker {
+  constructor({ sel, idOf, scope, unit }) {
+    this.sel = sel;
+    this.idOf = idOf;
+    this.scope = scope;
+    this.unit = unit || '개';
+    this.rows = [];
+    this.acts = [];
+  }
+
+  /** 머리줄의 칸. 표의 첫 칸으로 쓴다. */
+  head(title) {
+    return `<th class="tight"><input type="checkbox" data-all title="${esc(title || '지금 보이는 것 전부 고르기')}"></th>`;
+  }
+
+  /** 줄 하나의 칸. */
+  cell(r) {
+    const k = this.idOf(r);
+    return `<td class="tight"><input type="checkbox" data-pick="${esc(k)}" ${this.sel.has(k) ? 'checked' : ''}></td>`;
+  }
+
+  /** 고른 것만 골라낸다. */
+  picked(all) { return all.filter(r => this.sel.has(this.idOf(r))); }
+
+  /**
+   * 표를 그린 <b>뒤에</b> 부른다.
+   *
+   * rows   지금 보이는 줄 — 머리줄 칸은 이만큼에 걸린다
+   * acts   고른 것이 있어야 눌리는 단추들
+   * count  몇 개 골랐는지 적을 곳
+   * tail   그 뒤에 덧붙일 글(함수)
+   * again  머리줄 칸을 눌렀을 때 표를 다시 그리는 함수
+   */
+  wire({ rows, acts, count, tail, again }) {
+    this.rows = rows;
+    this.acts = acts || [];
+    this.countAt = count;
+    this.tail = tail;
+
+    const root = $(this.scope);
+    if (!root) return;
+
+    $$('input[data-pick]', root).forEach(b => b.onchange = () => {
+      if (b.checked) this.sel.add(b.dataset.pick); else this.sel.delete(b.dataset.pick);
+      this.refresh();
+    });
+
+    const all = $('input[data-all]', root);
+    if (all) all.onchange = () => {
+      const on = all.checked;
+      this.rows.forEach(r => {
+        const k = this.idOf(r);
+        if (on) this.sel.add(k); else this.sel.delete(k);
+      });
+      if (again) again(); else this.refresh();
+    };
+
+    this.refresh();
+  }
+
+  /** 머리줄 칸의 모양 · 단추 · 센 수를 지금 상태에 맞춘다. */
+  refresh() {
+    const root = $(this.scope);
+    if (!root) return;
+
+    const on = this.rows.filter(r => this.sel.has(this.idOf(r))).length;
+    const all = $('input[data-all]', root);
+
+    if (all) {
+      all.checked = this.rows.length > 0 && on === this.rows.length;
+
+      // 반만 고른 것을 '안 고름' 으로 보여 주면, 한 번 눌렀을 때 풀릴지 잡힐지 모른다.
+      all.indeterminate = on > 0 && on < this.rows.length;
+    }
+
+    // 아무것도 안 골랐으면 누를 것이 없다. 눌리는데 아무 일도 안 일어나는 것보다,
+    // 눌리지 않는 편이 '먼저 고르라' 는 말을 대신한다.
+    this.acts.forEach(id => { const b = $(id); if (b) b.disabled = this.sel.size === 0; });
+
+    const say = this.countAt ? $(this.countAt) : null;
+    if (!say) return;
+
+    // 지금 화면에 없는데 골라져 있는 것.
+    //
+    // 찾아서 고른 뒤 찾던 말을 바꾸면 이런 것이 생긴다. 세지 않고 넘어가면 눈에 보이는
+    // 것만 잡힌 줄 알고 단추를 누른다 — <b>보이는 것보다 많이 지워지는</b> 자리다.
+    const away = this.sel.size - on;
+
+    say.innerHTML = (this.sel.size ? `<b>${this.sel.size}${this.unit} 고름</b>` : '')
+      + (away > 0 ? ` <span class="pill stop">${away}${this.unit}은 지금 화면에 없음</span>` : '')
+      + (this.sel.size && this.tail ? ' · ' : '')
+      + (this.tail ? this.tail() : '');
+  }
+}
 
 // ── 구성원 ──────────────────────────────────────────────────────────────
 
@@ -566,12 +776,16 @@ function peopleTree(rows) {
   put('role:라이선스 없음', '라이선스 없음', rows.filter(r => r.role === '라이선스 없음'));
   put('role:학교 밖', '학교 밖', rows.filter(r => r.role === '학교 밖'));
 
+  // 라이선스가 그 사람과 엇갈려 보이는 이들. 갈래가 아니라 <b>할 일</b>이라 맨 아래 둔다.
+  put('doubt', '라이선스 확인', rows.filter(r => r.doubt));
+
   return [{ id: 'all', label: '전체', count: rows.length, kids }];
 }
 
 /** 고른 가지에 드는 사람인지. */
 function inBranch(r, pick) {
   if (!pick || pick === 'all') return true;
+  if (pick === 'doubt') return !!r.doubt;
   if (pick === 'stray') return r.role === '학생' && (!r.grade || !r.classNo);
   if (pick.startsWith('role:')) return r.role === pick.slice(5);
   if (pick.startsWith('grade:')) return r.role === '학생' && r.grade === pick.slice(6);
@@ -615,12 +829,35 @@ PAGES['구성원'] = async () => {
   // 칸을 친 사람들. 명령 줄의 단추가 전부 이것을 대상으로 삼는다.
   state.sel = state.sel || new Set();
 
+  const pick = new Picker({ sel: state.sel, idOf: r => r.upn, scope: '#page', unit: '명' });
+
+  const sorter = new Sorter({
+    on: state.sort,
+    scope: '#page',
+    by: {
+      // 그룹 칸은 글자가 아니라 개수로 — '많이 속한 사람' 을 보려는 칸이다.
+      groupText: (a, b, dir) =>
+        dir * ((a.groups.length - b.groups.length) || a.name.localeCompare(b.name, 'ko')),
+
+      // 모르는 날은 어느 쪽으로 세우든 늘 아래로 보낸다.
+      created: (a, b, dir) => {
+        const x = a.created || '';
+        const y = b.created || '';
+        if (!x && !y) return 0;
+        if (!x || !y) return x ? -1 : 1;
+        return dir * x.localeCompare(y, 'ko');
+      },
+    },
+  });
+
   // 라이선스를 <b>한 사람도</b> 못 읽었으면 팀에 안 붙은 것이다.
   //
   // 붙어 있는데 몇 사람만 비는 것과는 다른 일이다 — 그건 그 사람에게 팀 라이선스가
   // 없는 것이라 '모름' 이 맞는 말이다. 전원이 '모름' 일 때만 붙으라고 권한다.
   const noLicense = p.read && state.people.length > 0
     && state.people.every(r => r.license === '모름');
+
+  const doubts = state.people.filter(r => r.doubt);
 
   const tree = peopleTree(state.people);
 
@@ -654,6 +891,38 @@ PAGES['구성원'] = async () => {
       <button class="go" id="withteams">팀에 붙고 다시 읽기</button>
     </div>`}
 
+    <!--
+      한 줄로 접어 둔다. 이 낱장에서 정작 넓어야 하는 것은 표다 —
+      안내가 화면을 다 차지하면 표가 접혀 내려가, 걸러 놓고도 무엇이 걸렸는지 못 본다.
+      숫자와 [누구인지 보기] 만 늘 보이고, 바꾸는 차례는 펼쳐야 나온다.
+    -->
+    ${doubts.length === 0 ? '' : `<div class="card warn" style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+      <div class="grow" style="min-width:260px">
+        <b>라이선스가 그 사람과 안 맞아 보이는 분이 ${doubts.length}명 있습니다.</b>
+        <span class="sub">선생님인데 학생 라이선스인 경우가 흔합니다.</span>
+      </div>
+      <button id="see-doubt">누구인지 보기</button>
+      <details class="tell plain" style="flex-basis:100%;margin:0">
+        <summary>어떻게 바꾸나 — 관리 센터에서 하는 일</summary>
+        <div class="body sub">
+          <b>라이선스 교체는 Teavel 이 하지 않습니다.</b> 바꾸는 차례는 이렇습니다.
+          <b>빼고 넣는 것이 아니라 한 화면에서 함께 고치셔야</b> 자리가 비는 동안 메일·팀이 끊기지 않습니다.
+          <ol style="margin:8px 0">
+            <li><b>사용자 › 활성 사용자</b> 에서 그분을 고릅니다</li>
+            <li><b>라이선스 및 앱</b> 칸을 엽니다</li>
+            <li>학생 라이선스의 체크를 풀고 교직원 라이선스를 체크합니다</li>
+            <li><b>변경 내용 저장</b></li>
+          </ol>
+          바꾸신 뒤 이 화면에서 <b>[팀에 붙고 다시 읽기]</b> 를 누르시면 갈래가 새로 잡힙니다.
+          반영에 시간이 걸릴 수 있어 바로 안 바뀌면 조금 뒤에 다시 읽어 주세요.
+          <div style="margin-top:10px">
+            <a href="https://admin.microsoft.com/Adminportal/Home#/users" target="_blank" rel="noreferrer noopener">
+              <button>관리 센터에서 사용자 열기 ↗</button></a>
+          </div>
+        </div>
+      </details>
+    </div>`}
+
     ${!p.read || p.scanned ? '' : `<div class="card warn" style="display:flex;align-items:center;gap:14px">
       <div class="grow">
         <b>누가 어느 팀에 있는지 아직 안 읽었습니다.</b>
@@ -680,12 +949,12 @@ PAGES['구성원'] = async () => {
       <div class="grip" id="tree-grip" title="끌어서 너비를 바꾸실 수 있습니다"></div>
       <div class="wrap"><table>
         <thead><tr>
-          <th class="tight"><input type="checkbox" id="all" title="지금 보이는 사람 전부 고르기"></th>
-          <th class="sortable" data-sort="name">표시 이름 <span class="arrow" data-arrow="name"></span></th>
-          <th class="sortable" data-sort="upn">ID <span class="arrow" data-arrow="upn"></span></th>
-          <th class="sortable" data-sort="license">라이선스 <span class="arrow" data-arrow="license"></span></th>
-          <th class="sortable" data-sort="groupText">속해 있는 그룹 <span class="arrow" data-arrow="groupText"></span></th>
-          <th class="sortable" data-sort="created">계정 만든 날 <span class="arrow" data-arrow="created"></span></th>
+          ${pick.head('지금 보이는 사람 전부 고르기')}
+          ${sorter.head('name', '표시 이름')}
+          ${sorter.head('upn', 'ID')}
+          ${sorter.head('license', '라이선스')}
+          ${sorter.head('groupText', '속해 있는 그룹')}
+          ${sorter.head('created', '계정 만든 날')}
           <th></th>
         </tr></thead>
         <tbody id="rows"></tbody>
@@ -722,7 +991,7 @@ PAGES['구성원'] = async () => {
     반 전체를 하시려는 경우는 그대로 살아 있다. 반을 고르고 머리줄의 칸 하나만 치면
     그 반이 통째로 잡힌다. 다른 점은 <b>무엇이 잡혔는지가 눈에 보인다</b>는 것뿐이다.
   */
-  const picked = () => state.people.filter(r => state.sel.has(r.upn));
+  const picked = () => pick.picked(state.people);
 
   // 일을 적어 둘 이름. 가지를 통째로 고르신 것이면 '3학년 2반' 이라고 적는 편이
   // '고른 사람 29명' 보다 낫다 — 나중에 진행 기록을 볼 때 무엇을 했는지가 남는다.
@@ -754,16 +1023,28 @@ PAGES['구성원'] = async () => {
   const readppl = $('#readppl');
   if (readppl) readppl.onclick = async () => run(await api('/api/people/read', {}), draw);
 
+  // 나무의 '라이선스 확인' 가지로 데려다 놓는다. 이름을 나열하는 것보다
+  // 그 사람들만 남은 표를 보여 주는 편이 낫다 — 거기서 바로 칸을 칠 수 있다.
+  const seeDoubt = $('#see-doubt');
+  if (seeDoubt) seeDoubt.onclick = () => {
+    state.pick = 'doubt';
+    state.open.add('doubt');
+    state.sel.clear();
+    paintTree();
+    paint();
+
+    // 표를 눈앞에 가져다 놓는다. 걸러 놓고도 그 표가 화면 밖에 있으면
+    // 아무 일도 안 일어난 것처럼 보인다 — 실제로 그렇게 보였다(2026-09-18).
+    const split = $('.split');
+    if (split && split.scrollIntoView) split.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   // 팀에 붙은 뒤 읽는다. 라이선스는 이 길로만 채워진다.
   const withteams = $('#withteams');
   if (withteams) withteams.onclick = async () =>
     run(await api('/api/people/read', { withTeams: true }), draw);
 
-  $$('th.sortable').forEach(th => th.onclick = () => {
-    const key = th.dataset.sort;
-    state.sort = { key, dir: state.sort.key === key ? -state.sort.dir : 1 };
-    paint();
-  });
+  sorter.wire(paint);
 
   paintTree();
   paint();
@@ -796,38 +1077,15 @@ PAGES['구성원'] = async () => {
 
   function paint() {
     const q = $('#q').value.trim();
-    const { key, dir } = state.sort;
 
     const branch = state.people.filter(r => inBranch(r, state.pick));
-    const rows = branch.filter(r => !q || r.name.includes(q) || r.upn.includes(q));
-
-    rows.sort((a, b) => {
-      // 그룹 칸은 글자가 아니라 개수로 줄을 세운다 — '많이 속한 사람' 을 보려는 칸이다.
-      if (key === 'groupText')
-        return dir * ((a.groups.length - b.groups.length) || a.name.localeCompare(b.name, 'ko'));
-
-      const x = String(a[key] || '');
-      const y = String(b[key] || '');
-
-      // 모르는 날은 어느 쪽으로 세우든 늘 아래로 보낸다. 오래된 계정을 찾으려고
-      // 세우는 칸인데 빈 값이 맨 위를 차지하면 그 칸이 뜻을 잃는다.
-      if (key === 'created' && (!x || !y)) {
-        if (!x && !y) return 0;
-        return x ? -1 : 1;
-      }
-
-      return dir * x.localeCompare(y, 'ko');
-    });
-
-    $$('[data-arrow]').forEach(s => {
-      s.textContent = s.dataset.arrow === key ? (dir > 0 ? '▲' : '▼') : '';
-    });
+    const rows = sorter.sort(branch.filter(r => !q || r.name.includes(q) || r.upn.includes(q)));
 
     $('#rows').innerHTML = rows.length === 0
       ? `<tr><td colspan="7" class="sub">여기에 든 사람이 없습니다.</td></tr>`
       : rows.slice(0, 500).map(r => `
         <tr class="${r.licensed ? '' : 'dim'}">
-          <td class="tight"><input type="checkbox" data-sel="${esc(r.upn)}" ${state.sel.has(r.upn) ? 'checked' : ''}></td>
+          ${pick.cell(r)}
           <td class="name">${esc(r.name) || '<span class="pill stop">비어 있음</span>'}
               ${r.outsider ? '<span class="pill sys">학교 밖</span>' : ''}
               ${r.blocked === '1' ? '<span class="pill stop">차단됨</span>' : ''}</td>
@@ -835,6 +1093,7 @@ PAGES['구성원'] = async () => {
           <td class="tight">
             <span class="pill ${r.license === '교사' ? 'use' : r.license === '학생' ? 'new'
                               : r.license === '없음' ? 'stop' : 'sys'}">${esc(r.license)}</span>
+            ${r.doubt ? `<span class="pill cand" title="${esc(r.doubt)}">확인</span>` : ''}
             ${r.licenseCount ? `<span class="sub"> 묶음 ${r.licenseCount}명</span>` : ''}
           </td>
           <td>${r.groups.length
@@ -845,53 +1104,16 @@ PAGES['구성원'] = async () => {
         </tr>`).join('')
         + (rows.length > 500 ? `<tr><td colspan="7" class="sub">앞의 500명만 보여 드립니다. 왼쪽에서 반을 골라 주세요.</td></tr>` : '');
 
-    // ── 고르기 ──
-    //
     // 머리줄의 칸은 <b>지금 보이는 사람 전부</b>에 걸린다. 500명만 그려도 걸러진
     // 사람 전부가 잡힌다 — 화면에 안 보이는 것까지 잡히므로 고른 수를 명령 줄에 적는다.
-    $$('#rows input[data-sel]').forEach(b => b.onchange = () => {
-      if (b.checked) state.sel.add(b.dataset.sel); else state.sel.delete(b.dataset.sel);
-      after();
+    pick.wire({
+      rows,
+      acts: ['#assign', '#pw', '#block', '#unblock', '#del'],
+      count: '#count',
+      again: paint,
+      tail: () => `${rows.length}명`
+        + (rows.length !== state.people.length ? ` (전체 ${state.people.length}명)` : ''),
     });
-
-    const all = $('#all');
-    all.onchange = () => {
-      if (all.checked) rows.forEach(r => state.sel.add(r.upn));
-      else rows.forEach(r => state.sel.delete(r.upn));
-      paint();
-    };
-
-    after();
-
-    // 머리줄 칸의 모양과 단추가 눌리는지를 맞춘다.
-    function after() {
-      const on = rows.filter(r => state.sel.has(r.upn)).length;
-
-      all.checked = rows.length > 0 && on === rows.length;
-
-      // 반만 고른 것을 '안 고름' 으로 보여 주면, 한 번 눌렀을 때 풀릴지 잡힐지 모른다.
-      all.indeterminate = on > 0 && on < rows.length;
-
-      // 아무도 안 골랐으면 누를 것이 없다. 눌리는데 아무 일도 안 일어나는 것보다,
-      // 눌리지 않는 편이 '먼저 고르라' 는 말을 대신한다.
-      ['#assign', '#pw', '#block', '#unblock', '#del'].forEach(id => {
-        const b = $(id);
-        if (b) b.disabled = state.sel.size === 0;
-      });
-
-      // 지금 화면에 없는데 골라져 있는 사람.
-      //
-      // 찾아서 고른 뒤 찾던 말을 지우면 이런 사람이 생긴다. 세지 않고 넘어가면
-      // 관리자는 눈에 보이는 것만 잡힌 줄 알고 단추를 누른다 — <b>보이는 것보다
-      // 많이 지워지는</b> 자리라 반드시 말해야 한다.
-      const away = state.sel.size - on;
-
-      $('#count').innerHTML = (state.sel.size ? `<b>${state.sel.size}명 고름</b>` : '')
-        + (away > 0 ? ` <span class="pill stop">${away}명은 지금 화면에 없음</span>` : '')
-        + (state.sel.size ? ' · ' : '')
-        + `${rows.length}명`
-        + (rows.length !== state.people.length ? ` (전체 ${state.people.length}명)` : '');
-    }
 
     $$('#rows button[data-upn]').forEach(b => b.onclick = async () => {
       const who = state.people.find(x => x.upn === b.dataset.upn);
@@ -971,10 +1193,7 @@ async function openAssign(people, where) {
 
     ${one ? '' : `<details class="tell">
       <summary>누가 들어가는지 보기 (${targets.length}명)</summary>
-      <div class="body">
-        ${targets.slice(0, 300).map(r => `<span class="pill sys" style="margin:1px">${esc(r.name || r.upn)}</span>`).join(' ')}
-        ${targets.length > 300 ? `<div class="sub" style="margin-top:8px">…그 밖에 ${targets.length - 300}명 더</div>` : ''}
-      </div>
+      <div class="body">${whoList(targets)}</div>
     </details>`}
 
     <div class="acts">
@@ -1048,11 +1267,7 @@ function openBlock(people, where, blocked) {
 
     <details class="tell">
       <summary>누가 ${esc(what)} 되는지 보기 (${targets.length}명)</summary>
-      <div class="body">
-        ${targets.slice(0, 300).map(r =>
-          `<span class="pill sys" style="margin:1px">${esc(r.name || r.upn)}</span>`).join(' ')}
-        ${targets.length > 300 ? `<div class="sub" style="margin-top:8px">…그 밖에 ${targets.length - 300}명 더</div>` : ''}
-      </div>
+      <div class="body">${whoList(targets)}</div>
     </details>`}
 
     <div class="acts">
@@ -1129,11 +1344,7 @@ function openRemove(people, where) {
 
     <details class="tell" open>
       <summary>지워지는 사람 (${targets.length}명)</summary>
-      <div class="body">
-        ${targets.slice(0, 300).map(r =>
-          `<span class="pill stop" style="margin:1px">${esc(r.name || r.upn)}</span>`).join(' ')}
-        ${targets.length > 300 ? `<div class="sub" style="margin-top:8px">…그 밖에 ${targets.length - 300}명 더</div>` : ''}
-      </div>
+      <div class="body">${whoList(targets, { kind: 'stop' })}</div>
     </details>
 
     <div class="card">
@@ -1737,6 +1948,64 @@ function openNewTeam() {
  * <b>따로 세워 둔다.</b> 위 표와 섞으면 지우는 무게가 달라서 위험하다 —
  * M365 그룹은 30일 되살릴 수 있지만 보안 그룹은 지우는 순간 끝이다.
  */
+/*
+  보안 그룹 표의 고르기. 구성원 표와 <b>같은 장치</b>를 쓴다 —
+  칸을 치고, 머리줄로 한꺼번에 잡고, 지우기는 명령 줄 단추 하나다.
+
+  낱장을 다시 그려도 고른 것이 남아야 해서 여기 한 벌만 둔다.
+*/
+const secPick = new Picker({ sel: new Set(), idOf: r => r.id, scope: '#sec', unit: '개' });
+
+/*
+  줄 세우기도 구성원 표와 <b>같은 장치</b>를 쓴다.
+
+  정리하려고 보는 표라 차례가 중요하다 — <b>0명이면서 오래된 것</b>이 가장 안전한
+  정리 후보인데, 세울 수 없으면 그것들을 눈으로 훑어 찾아야 한다.
+*/
+const secSort = new Sorter({
+  on: { key: 'name', dir: 1 },
+  scope: '#sec',
+  by: {
+    // 구성원 수는 글자가 아니라 수로 센다. 못 센 것('')은 0이 아니라 <b>모름</b>이라
+    // 늘 아래로 보낸다 — 0명인 줄 알고 지우면 안 된다.
+    members: (a, b, dir) => {
+      const x = a.members === '' ? null : Number(a.members);
+      const y = b.members === '' ? null : Number(b.members);
+      if (x === null && y === null) return 0;
+      if (x === null || y === null) return x === null ? 1 : -1;
+      return dir * (x - y);
+    },
+
+    // 만든 날을 모르는 것도 늘 아래로.
+    made: (a, b, dir) => {
+      const x = a.made || '';
+      const y = b.made || '';
+      if (!x && !y) return 0;
+      if (!x || !y) return x ? -1 : 1;
+      return dir * x.localeCompare(y, 'ko');
+    },
+  },
+});
+
+/**
+ * 구성원 수 칸에 마우스를 올렸을 때 <b>누가 들어 있는지</b> 띄운다.
+ *
+ * 지울지 말지는 대개 수가 아니라 <b>누가 들어 있나</b>로 갈린다. '3명' 만 보고는
+ * 관리 센터를 따로 열어 확인해야 했다.
+ *
+ * 다섯까지만 적고 그 위는 <b>…</b> 로 맺는다 — 서버가 다섯만 실어 보낸다.
+ * 수백 명짜리 그룹의 이름을 다 띄워 봐야 읽히지 않고, 그런 그룹은 어차피
+ * 지울 것이 아니다.
+ */
+function secWho(r) {
+  if (!r.who) return '';
+
+  const n = Number(r.members) || 0;
+  const tail = n > 5 ? ' …' : '';
+
+  return `title="${esc(r.who + tail)}" style="cursor:help"`;
+}
+
 function securitySection(adv) {
   const rows = (adv.creation.groups || []).filter(r => r.kind !== 'm365');
 
@@ -1759,45 +2028,100 @@ function securitySection(adv) {
     Microsoft 365 그룹과 달리 [삭제된 그룹] 에 남지 않습니다.</p>
 
     ${rows.length === 0 ? `<div class="card"><b>보안 그룹이 없습니다.</b></div>` : `
-    <div class="wrap"><table>
-      <thead><tr><th>이름</th><th class="num">구성원</th><th>만든 날</th><th>종류</th><th></th></tr></thead>
-      <tbody>${rows.map(r => `
-        <tr>
-          <td class="name">${esc(r.name)}</td>
-          <td class="num">${r.members === '' ? '<span class="sub">모름</span>' : esc(r.members) + '명'}</td>
-          <td class="tight sub">${esc(r.made) || '모름'}</td>
-          <td><span class="pill ${r.kind === 'security' ? 'sys' : 'stop'}">${r.kind === 'security' ? '보안 그룹' : '배포 그룹'}</span></td>
-          <td class="tight"><button class="tiny bad" data-secdel="${esc(r.id)}">지우기</button></td>
-        </tr>`).join('')}</tbody>
-    </table></div>`}
+    <div id="sec">
+      <div class="commands">
+        <button class="cmd bad" id="sec-del"><span class="i">&#xE74D;</span> 그룹 지우기</button>
+        <button class="cmd" id="sec-read"><span class="i">&#xE72C;</span> 다시 읽기</button>
+        <span class="grow"></span>
+        <span class="sub" id="sec-count"></span>
+      </div>
 
-    <div style="margin-top:12px"><button id="sec-read">다시 읽기</button></div>`;
+      <div class="wrap"><table>
+        <thead><tr>
+          ${secPick.head('지금 보이는 그룹 전부 고르기')}
+          ${secSort.head('name', '이름')}
+          ${secSort.head('members', '구성원', 'num')}
+          ${secSort.head('made', '만든 날')}
+          ${secSort.head('kind', '종류')}
+        </tr></thead>
+        <tbody id="sec-rows"></tbody>
+      </table></div>
+    </div>`}
+
+    ${rows.length === 0 ? `<div style="margin-top:12px"><button id="sec-read">다시 읽기</button></div>` : ''}`;
 }
 
 function wireSecurity() {
+  // 같은 일감이 팀 만들기 제한과 그룹 목록을 함께 읽는다. 어디서 눌렀는지를 알려 주어야
+  // 진행 칸에 '보안 그룹을 읽는 중' 이라고 적힌다 — 여기서 누르고 '팀 만들기 제한' 이
+  // 뜨면 엉뚱한 것을 누른 줄 안다.
   const read = $('#sec-read');
-  if (read) read.onclick = async () => run(await api('/api/advanced/creation/read', {}), draw);
+  if (read) read.onclick = async () =>
+    run(await api('/api/advanced/creation/read', { for: 'groups' }), draw);
 
-  $$('button[data-secdel]').forEach(b => b.onclick = async () => {
-    const row = (state.adv.creationGroups || []).find(x => x.id === b.dataset.secdel);
-    if (!row) return;
+  const all = (state.adv.creationGroups || []).filter(r => r.kind !== 'm365');
+  if (all.length === 0) return;
+
+  let rows = all;
+
+  // 줄만 다시 그린다. 칸 이름이나 명령 줄까지 다시 그리면 고른 것을 비추는 칸이
+  // 깜빡이고, 무엇이 잡혀 있었는지 눈으로 놓친다.
+  const paintSec = () => {
+    rows = secSort.sort(all);
+
+    $('#sec-rows').innerHTML = rows.map(r => `
+      <tr>
+        ${secPick.cell(r)}
+        <td class="name">${esc(r.name)}</td>
+        <td class="num" ${secWho(r)}>${r.members === '' ? '<span class="sub">모름</span>' : esc(r.members) + '명'}</td>
+        <td class="tight sub">${esc(r.made) || '모름'}</td>
+        <td><span class="pill ${r.kind === 'security' ? 'sys' : 'stop'}">${r.kind === 'security' ? '보안 그룹' : '배포 그룹'}</span></td>
+      </tr>`).join('');
+
+    secPick.wire({
+      rows,
+      acts: ['#sec-del'],
+      count: '#sec-count',
+      again: paintSec,
+      tail: () => `${rows.length}개`,
+    });
+  };
+
+  secSort.wire(paintSec);
+  paintSec();
+
+  const del = $('#sec-del');
+  if (del) del.onclick = async () => {
+    const targets = secPick.picked(all);
+    if (targets.length === 0) return;
+
+    // 여럿이면 몇 개인지, 하나면 그 이름을 적게 한다 — 계정 지우기와 같은 문이다.
+    // 하나일 때 '1' 을 적게 하면 사실상 문이 없는 것과 같다.
+    const one = targets.length === 1 ? targets[0] : null;
+    const wanted = one ? one.name : String(targets.length);
 
     const typed = await ask({
       title: '보안 그룹 지우기',
-      confirm: '지우기', danger: true, field: true, placeholder: row.name,
+      confirm: '지우기', danger: true, field: true, placeholder: wanted,
       body: `<div class="card warn" style="margin:0 0 12px">
                <b>보안 그룹은 되살릴 수 없습니다.</b>
                <div class="sub">Microsoft 365 그룹은 [삭제된 그룹] 에 30일 남지만,
                보안 그룹은 거기 남지 않습니다. 지우면 끝입니다.</div>
              </div>
-             <p><b>${esc(row.name)}</b>${row.members === '' ? '' : ` · 구성원 ${esc(row.members)}명`}</p>
-             <p>이 그룹으로 무엇을 통제하고 있었다면 그 통제가 함께 풀립니다.<br>
-             지우시려면 아래에 <b>이름을 그대로</b> 적어 주세요.</p>`,
+             <p>이 그룹들로 무엇을 통제하고 있었다면 그 통제가 함께 풀립니다.</p>
+             <details class="tell plain" open>
+               <summary>지워지는 것 (${targets.length}개)</summary>
+               <div class="body">${whoList(targets, { kind: 'stop', unit: '개', name: r => r.name })}</div>
+             </details>
+             <p>지우시려면 아래에 <b>${one ? '이름을 그대로' : `<code>${esc(wanted)}</code> 을(를)`}</b> 적어 주세요.</p>`,
     });
     if (typed === null) return;
 
-    run(await api('/api/advanced/groups/delete', { id: row.id, typed: (typed || '').trim() }), draw);
-  });
+    run(await api('/api/advanced/groups/delete', {
+      ids: targets.map(r => r.id),
+      typed: (typed || '').trim(),
+    }), draw);
+  };
 }
 
 function securityCard(hand) {
