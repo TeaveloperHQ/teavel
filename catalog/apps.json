@@ -71,6 +71,27 @@
         "'수업메모.exe' 가 함께 설치되어 Ctrl+Alt+M 으로 열립니다."
       ],
       "mcp": null
+    },
+    {
+      "id": "proctorscan",
+      "name": "ProctorScan — 시험장 치팅 탐지",
+      "summary": "시험장에서 숨긴 이어폰·워치·보조폰을 교사 폰이 BLE/WiFi 로 자동 탐지합니다. (Android 전용)",
+      "$platform": "android — 교사 PC 가 아니라 교사 스마트폰에 설치합니다. 따라서 installDir/exe 는 사용하지 않고, 포털 페이지가 APK 다운로드·설치 안내를 제공합니다.",
+      "install": {
+        "kind": "portal",
+        "portalPage": "https://github.com/TeaveloperHQ/ProctorScan/releases/latest",
+        "platform": "android",
+        "installDir": null,
+        "exe": null
+      },
+      "activation": null,
+      "notes": [
+        "교사의 Android 스마트폰에 설치합니다 (PC 가 아닙니다).",
+        "처음 실행 시 BLE / 위치 / 알림 / 주변 WiFi 권한을 모두 허용해야 스캔이 됩니다.",
+        "Gemini Nano 는 지원 기기(Pixel 8/9, Galaxy S24/S25, Z Fold6 등) 에서 자동 활성화됩니다 — 미지원 기기는 룰 기반 알람만 동작합니다.",
+        "시험 전에 '등록 모드' 로 교실 공식 기기(교사 폰·수거함) 를 한 번 스캔한 뒤 '감독 모드' 로 전환하세요."
+      ],
+      "mcp": null
     }
   ]
 }
